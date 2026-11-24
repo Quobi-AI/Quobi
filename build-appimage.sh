@@ -15,6 +15,10 @@
 #   * doesn't touch the running daemon (you restart it yourself, on --install)
 set -euo pipefail
 
+# AppImageLauncher can intercept linuxdeploy's AppImage plugins and abort them
+# before they run. Build tools and extraction must bypass desktop integration.
+export APPIMAGELAUNCHER_DISABLE=1
+
 ROOT="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 DAEMON_DIR="$ROOT/voice-type"
 DESKTOP_DIR="$ROOT/voice-type-desktop"
