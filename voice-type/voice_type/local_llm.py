@@ -147,6 +147,11 @@ class LocalLLMServer:
             branded_exec_path(self._bin, "quobi-cleanup"), "-m", self._model,
             "--host", "127.0.0.1", "--port", str(self._port),
             "-c", str(self._ctx), "-ngl", str(self._ngl),
+            # Dictation needs one slot, not llama-server's four-slot default.
+            # Its default 8 GiB prompt cache and 32 recurrent-state checkpoints
+            # per slot otherwise accumulate RAM as different dictations arrive.
+            # Keep one checkpoint for prefix reuse, without a history cache.
+            "--parallel", "1", "--cache-ram", "0", "--ctx-checkpoints", "1",
         ]
         if self._threads > 0:
             cmd += ["--threads", str(self._threads)]
