@@ -295,6 +295,23 @@ pub fn ensure_install(app: &tauri::AppHandle) {
 #[cfg(not(windows))]
 pub fn spawn(app: &tauri::AppHandle) -> Result<(), String> {
     ensure_install(app);
+    // The user manager can retain DISPLAY from an old login or an SSH session.
+    // Its service inherits that environment instead of Quobi's, so dictation
+    // works but the tray and recording overlay silently fail to open. Import
+    // only desktop connection variables from the app's current session.
+    let desktop_vars: Vec<&str> = [
+        "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_SESSION_TYPE",
+        "XDG_CURRENT_DESKTOP", "DBUS_SESSION_BUS_ADDRESS",
+    ]
+    .into_iter()
+    .filter(|key| std::env::var_os(key).is_some())
+    .collect();
+    if !desktop_vars.is_empty() {
+        let _ = Command::new("systemctl")
+            .args(["--user", "import-environment"])
+            .args(&desktop_vars)
+            .status();
+    }
     // 1. systemd user service (now present after ensure_install enabled autostart).
     let ok = Command::new("systemctl")
         .args(["--user", "start", DAEMON_UNIT])
