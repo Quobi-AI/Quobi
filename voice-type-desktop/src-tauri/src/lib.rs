@@ -42,6 +42,8 @@ pub fn run() {
             settings::get_parakeet_variant,
             settings::set_parakeet_variant,
             settings::get_cleanup_settings,
+            settings::get_cleanup_state,
+            settings::set_cleanup_enabled,
             settings::save_cleanup_settings,
             settings::discover_local_models,
             settings::restart_daemon,

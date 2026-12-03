@@ -8,6 +8,7 @@ import {
   isParakeetDownloaded, startParakeetDownload,
   getParakeetVariant, setParakeetVariant,
   getAutostart, setAutostart,
+  getCleanupState, setCleanupEnabled, type CleanupRuntime,
 } from "../lib/api";
 import { KeyCapture } from "./KeyCapture";
 import { openIssue, isReportConfigured } from "../lib/report";
@@ -32,6 +33,49 @@ export function SettingsView({
   const [cleanup, setCleanup] = useState<CleanupSettings>({
     local_model: "", local_accel: "auto",
   });
+  const [runtime, setRuntime] = useState<CleanupRuntime | null>(null);
+  const [requested, setRequested] = useState<boolean | null>(null);
+  const [controlError, setControlError] = useState("");
+  const running = status?.daemon_running;
+  useEffect(() => {
+    if (!running) {
+      setRuntime(null);
+      setRequested(null);
+      return;
+    }
+    let active = true;
+    const refresh = async () => {
+      try {
+        const result = await getCleanupState();
+        if (!active) return;
+        setRuntime(result);
+        if (result.state === (requested ? "loaded" : "unloaded") || result.state === "error")
+          setRequested(null);
+      } catch {
+        if (active) setRuntime(null);
+      }
+    };
+    void refresh();
+    const poll = setInterval(refresh, 700);
+    const timeout = requested === null ? undefined : setTimeout(() => {
+      setRequested(null);
+      setControlError("The daemon did not confirm the change.");
+    }, 150000);
+    return () => { active = false; clearInterval(poll); clearTimeout(timeout); };
+  }, [running, requested]);
+
+  async function toggleCleanup() {
+    const enabled = runtime?.state !== "loaded";
+    setControlError("");
+    try {
+      await setCleanupEnabled(enabled);
+      setRequested(enabled);
+    } catch (error) {
+      setControlError(String(error));
+    }
+  }
+  const loading = runtime?.state === "loading" || requested === true;
+  const unloading = runtime?.state === "unloading" || requested === false;
   const [cleanupSaved, setCleanupSaved] = useState(false);
   // .gguf files found in the models dir (the dropdown options).
   const [localModels, setLocalModels] = useState<string[]>([]);
@@ -241,6 +285,22 @@ export function SettingsView({
         <p className="mb-2 text-[12px] leading-relaxed text-fg-soft">
           The polish pass that strips filler and fixes punctuation. Runs fully
           on-device — your words never leave this machine, with zero per-use cost.
+        </p>
+        <Row label="llama.cpp">
+          <button
+            onClick={toggleCleanup}
+            disabled={!running || !runtime || loading || unloading}
+            className="rounded-md border border-line bg-surface px-3 py-1.5 text-[12px] font-medium hover:border-accent disabled:opacity-50"
+          >
+            {loading ? "Loading…" : unloading ? "Unloading…" :
+              runtime?.state === "loaded" ? "Unload model" : "Load model"}
+          </button>
+        </Row>
+        <p aria-live="polite" className="mt-1 text-[11px] text-fg-soft">
+          {controlError || (!running ? "Start dictation to control the cleanup model." :
+            runtime?.error || (!runtime ? "Waiting for daemon status…" :
+            runtime.state === "loaded" ? "Loaded. Unload to free memory and keep dictating raw text." :
+            runtime.state === "unloaded" ? "Unloaded. Dictation uses raw text." : ""))}
         </p>
         {(
           <>

@@ -165,6 +165,9 @@ class Pipeline:
 
     # ---- hotkey hooks --------------------------------------------------
 
+    def set_formatter(self, formatter: Formatter | None) -> None:
+        self._formatter = formatter
+
     def on_press(self) -> None:
         if self._cfg.hotkey.mode == "toggle":
             if self._recorder.is_recording():
@@ -351,11 +354,12 @@ class Pipeline:
 
         # LLM cleanup ----------------------------------------------------
         cleaned = raw
-        if self._formatter is not None and self._cfg.cleanup.enabled:
+        formatter = self._formatter
+        if formatter is not None:
             self._indicator.set_state(State.FORMATTING)
             t1 = time.monotonic()
             try:
-                polished = self._formatter.clean(raw)
+                polished = formatter.clean(raw)
                 cleaned = polished or raw
             except FormatError as e:
                 log().warning("cleanup failed (%s); typing raw transcript", e)

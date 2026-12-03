@@ -1,10 +1,12 @@
 """Daemon entry point: `python -m voice_type` (dev) or the bundled `voice-type` binary."""
 from __future__ import annotations
 
+import json
 import os
 import signal
 import sys
 import threading
+import tomllib
 from pathlib import Path
 
 from . import __version__
@@ -163,48 +165,49 @@ def main() -> int:
 
     # Cleanup: spin up the bundled llama.cpp server on the fine-tuned Quill GGUF
     # and point the Formatter at its on-device /completion endpoint.
+    from .local_llm import LocalLLMError, LocalLLMServer, resolve_ngl
+
     llm_server = None
-    if cfg.cleanup.enabled:
-        from .local_llm import LocalLLMError, LocalLLMServer, resolve_ngl
-        ngl, accel_reason = resolve_ngl(cfg.cleanup.local_accel, cfg.cleanup.local_ngl)
-        log().info("cleanup acceleration: %s", accel_reason)
-        llm_server = LocalLLMServer(
-            binary=cfg.cleanup.local_bin,
-            model_path=cfg.cleanup.local_model,
-            port=cfg.cleanup.local_port,
-            n_gpu_layers=ngl,
-            ctx=cfg.cleanup.local_ctx,
+    report = _state_dir() / "cleanup-state.json"
+
+    def report_cleanup(state, error=None):
+        try:
+            report.parent.mkdir(parents=True, exist_ok=True)
+            tmp = report.with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_text(json.dumps({"state": state, "error": error}), encoding="utf-8")
+            tmp.replace(report)
+        except OSError as e:
+            log().warning("could not report cleanup state: %s", e)
+
+    def start_cleanup():
+        nonlocal llm_server
+        report_cleanup("loading")
+        ngl, reason = resolve_ngl(cfg.cleanup.local_accel, cfg.cleanup.local_ngl)
+        log().info("cleanup acceleration: %s", reason)
+        server = LocalLLMServer(
+            binary=cfg.cleanup.local_bin, model_path=cfg.cleanup.local_model,
+            port=cfg.cleanup.local_port, n_gpu_layers=ngl, ctx=cfg.cleanup.local_ctx,
             threads=cfg.cleanup.local_threads,
         )
         try:
-            llm_server.start()
-        except LocalLLMError as e:
-            # Don't die — degrade gracefully. Type the RAW transcription (no
-            # polish) so dictation still works while the cleanup model is missing
-            # or downloading. The GUI's first-run setup fetches it; until then,
-            # raw text beats a dead daemon.
-            log().warning("local cleanup model unavailable (%s); running WITHOUT "
-                          "cleanup — raw transcription only", e)
-            _notify("cleanup not ready",
-                    "Dictation works now (raw text). Download the cleanup model in "
-                    "Settings → Cleanup to enable polish.")
-            llm_server = None
-
-    # Cleanup is active only if enabled AND the local server actually started.
-    # If the model was missing, llm_server is None -> no Formatter -> raw output.
-    formatter = (
-        Formatter(
-            completion_url=llm_server.completion_url,
-            timeout_sec=cfg.cleanup.timeout_sec,
-            max_tokens=cfg.cleanup.max_tokens,
-            temperature=cfg.cleanup.temperature,
+            server.start()
+        except (LocalLLMError, OSError) as e:
+            server.stop()
+            report_cleanup("error", str(e))
+            log().warning("cleanup unavailable: %s", e)
+            return None
+        llm_server = server
+        formatter = Formatter(
+            completion_url=server.completion_url, timeout_sec=cfg.cleanup.timeout_sec,
+            max_tokens=cfg.cleanup.max_tokens, temperature=cfg.cleanup.temperature,
             style=effective_style,
         )
-        if llm_server is not None
-        else None
-    )
-    if cfg.cleanup.enabled:
-        log().info("cleanup model=%s", Path(cfg.cleanup.local_model).name or "(none)")
+        report_cleanup("loaded")
+        return formatter
+
+    formatter = start_cleanup() if cfg.cleanup.enabled else None
+    if not cfg.cleanup.enabled:
+        report_cleanup("unloaded")
 
     try:
         output = make_backend(
@@ -300,7 +303,34 @@ def main() -> int:
     )
 
     try:
-        stop.wait()
+        # Only the cleanup preference is live. Keep the keyboard and speech
+        # recognizer running during both model loading and unloading.
+        last_version = None
+        while not stop.wait(0.4):
+            if llm_server and not llm_server.running:
+                pipeline.set_formatter(None)
+                llm_server = None
+                report_cleanup("error", "The cleanup server exited. Load it again.")
+            try:
+                version = cfg.config_path.stat().st_mtime_ns
+                if version == last_version:
+                    continue
+                with cfg.config_path.open("rb") as config_file:
+                    enabled = tomllib.load(config_file).get("cleanup", {}).get("enabled", True)
+            except (OSError, ValueError):
+                continue
+            first_check = last_version is None
+            last_version = version
+            if enabled and llm_server is None and not (first_check and cfg.cleanup.enabled):
+                pipeline.set_formatter(start_cleanup())
+            elif not enabled and llm_server is not None:
+                report_cleanup("unloading")
+                pipeline.set_formatter(None)
+                llm_server.stop()
+                llm_server = None
+                report_cleanup("unloaded")
+            elif not enabled:
+                report_cleanup("unloaded")
     finally:
         listener.stop()
         pipeline.shutdown()

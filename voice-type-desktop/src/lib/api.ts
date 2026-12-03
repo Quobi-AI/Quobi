@@ -85,6 +85,18 @@ export const saveCleanupSettings = (s: CleanupSettings): Promise<void> =>
       })
     : Promise.resolve((mockCleanup = s, void 0));
 
+export type CleanupRuntime = {
+  state: "loaded" | "unloaded" | "loading" | "unloading" | "error";
+  error?: string | null;
+};
+let mockRuntime: CleanupRuntime = { state: "loaded" };
+export const getCleanupState = (): Promise<CleanupRuntime> =>
+  inTauri ? invoke("get_cleanup_state") : Promise.resolve(mockRuntime);
+export const setCleanupEnabled = async (enabled: boolean): Promise<void> => {
+  if (inTauri) await invoke("set_cleanup_enabled", { enabled });
+  else mockRuntime = { state: enabled ? "loaded" : "unloaded" };
+};
+
 // Quill cleanup-model tiers, hosted public on quobi/quill (Apache 2.0).
 export interface QuillTier {
   tier: "0.8b" | "2b" | "4b";

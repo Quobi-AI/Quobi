@@ -253,6 +253,25 @@ pub fn get_cleanup_settings() -> CleanupSettings {
 }
 
 #[tauri::command]
+pub fn set_cleanup_enabled(enabled: bool) -> Result<(), String> {
+    let path = paths::config_toml();
+    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let mut doc = text.parse::<toml_edit::DocumentMut>().map_err(|e| e.to_string())?;
+    if doc.get("cleanup").is_none() {
+        doc["cleanup"] = toml_edit::table();
+    }
+    doc["cleanup"]["enabled"] = toml_edit::value(enabled);
+    std::fs::write(path, doc.to_string()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_cleanup_state() -> Result<serde_json::Value, String> {
+    let path = paths::state_dir().join("cleanup-state.json");
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    serde_json::from_slice(&data).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn save_cleanup_settings(
     local_model: String,
     local_accel: String,

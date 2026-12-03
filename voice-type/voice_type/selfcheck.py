@@ -408,11 +408,7 @@ def _check(cfg, log_path: Path | None) -> Report:
             d.close()
 
     if state == "ready" and cfg.cleanup.enabled:
-        ready = next(ln for ln in reversed(rep.run) if _READY_MARK in ln)
-        if "cleanup=on" not in ready:
-            rep.failed.append("cleanup is enabled in config but did not start "
-                              "(raw transcription only)")
-        elif _cleanup_healthy(cfg.cleanup.local_port):
+        if _cleanup_healthy(cfg.cleanup.local_port):
             rep.passed.append("cleanup model up")
         else:
             rep.failed.append(f"cleanup server on port {cfg.cleanup.local_port} "

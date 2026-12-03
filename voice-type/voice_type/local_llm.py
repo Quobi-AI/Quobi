@@ -117,6 +117,10 @@ class LocalLLMServer:
         self._log_path = Path.home() / ".local/state/voice-type/llama-server.log"
 
     @property
+    def running(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    @property
     def base_url(self) -> str:
         return f"http://127.0.0.1:{self._port}/v1"
 
@@ -199,4 +203,5 @@ class LocalLLMServer:
             self._proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             self._proc.kill()
+            self._proc.wait()
         self._proc = None
