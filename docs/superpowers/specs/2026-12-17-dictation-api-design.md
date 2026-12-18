@@ -199,8 +199,11 @@ A new "Developer API" card in `SettingsView.tsx` with:
 - the port field.
 
 Rust commands go in `settings.rs`, following the existing `toml_edit` pattern.
-When the user first enables the API, the app generates a token from 32 random
-bytes, hex-encoded.
+When the API is enabled and `token` is empty, the **daemon** generates a token
+(32 random bytes, hex-encoded) at startup and writes it to `config.toml`;
+"regenerate" in Settings clears the token and restarts the daemon. The daemon
+writes `api-state.json` (state, scheme, LAN URLs, error; never the token) for
+Settings to display.
 
 ### Integration guide (`docs/INTEGRATION.md`)
 
