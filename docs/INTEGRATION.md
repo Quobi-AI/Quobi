@@ -80,7 +80,7 @@ a token. The token is what controls access.
 ### `GET /v1/health`
 
 ```json
-{ "ok": true, "version": "0.2.0", "stt": "ready", "cleanup": "loaded" }
+{ "ok": true, "version": "0.3.0", "stt": "ready", "cleanup": "loaded" }
 ```
 
 `cleanup` is `"unloaded"` when the cleanup model is turned off in Quobi; text
