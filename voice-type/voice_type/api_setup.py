@@ -55,6 +55,10 @@ def ensure_token(api: ApiConfig, cfg_file: Path) -> str:
         return api.token
     token = secrets.token_hex(32)
     config_mod.set_section_keys("api", {"token": token}, cfg_file)
+    try:
+        os.chmod(cfg_file, 0o600)  # the config now holds a secret
+    except OSError as e:
+        log().warning("api: could not make %s private: %s", cfg_file.name, e)
     api.token = token
     log().info("api: generated a new access token")
     return token

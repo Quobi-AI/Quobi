@@ -4,6 +4,8 @@
 **/.env
 *.key
 local.properties
+# dev-mode daemon config: may hold the dictation API token
+voice-type/config.toml
 
 # ---- python (daemon) ----
 __pycache__/

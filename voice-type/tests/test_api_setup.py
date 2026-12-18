@@ -56,6 +56,13 @@ class TokenTest(_Tmp):
         data = tomllib.loads(cfg_file.read_text(encoding="utf-8"))
         self.assertEqual(data["api"]["token"], token)
 
+    def test_ensure_token_makes_config_private(self) -> None:
+        cfg_file = self.dir / "config.toml"
+        cfg_file.write_text("[api]\n", encoding="utf-8")
+        os.chmod(cfg_file, 0o644)
+        S.ensure_token(ApiConfig(enabled=True), cfg_file)
+        self.assertEqual(stat.S_IMODE(cfg_file.stat().st_mode), 0o600)
+
     def test_ensure_token_keeps_existing(self) -> None:
         cfg_file = self.dir / "config.toml"
         cfg_file.write_text('[api]\ntoken = "abc"\n', encoding="utf-8")

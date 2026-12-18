@@ -219,6 +219,49 @@ class DictateTest(_ServerTest):
         self.assertLess(time.monotonic() - t0, 1.4)
 
 
+class SlowClientTest(_ServerTest):
+    def test_trickling_client_is_cut_off_at_the_deadline(self) -> None:
+        import socket
+        A._Handler.deadline = 0.6
+        try:
+            s = socket.create_connection(("127.0.0.1", self.server.port))
+            s.settimeout(5)
+            t0 = time.monotonic()
+            closed = False
+            for _ in range(40):  # one header byte every 0.1 s, never finishing
+                try:
+                    s.sendall(b"X")
+                    time.sleep(0.1)
+                except OSError:
+                    closed = True
+                    break
+            if not closed:
+                try:
+                    closed = s.recv(1) == b""
+                except OSError:
+                    closed = True
+            s.close()
+            self.assertTrue(closed)
+            self.assertLess(time.monotonic() - t0, 3.0)
+        finally:
+            A._Handler.deadline = A.CONNECTION_DEADLINE_SEC
+
+    def test_connection_cap_bounds_threads(self) -> None:
+        import socket
+        idle = [socket.create_connection(("127.0.0.1", self.server.port))
+                for _ in range(A.MAX_CONNECTIONS + 5)]
+        try:
+            time.sleep(0.3)
+            api_threads = [t for t in threading.enumerate()
+                           if t.name.startswith("Thread-") and t.is_alive()
+                           and not isinstance(t, threading.Timer)]
+            self.assertLessEqual(self.server.active_connections, A.MAX_CONNECTIONS)
+            self.assertLessEqual(len(api_threads), A.MAX_CONNECTIONS + 2)
+        finally:
+            for s in idle:
+                s.close()
+
+
 class CleanTest(_ServerTest):
     def test_clean_ok(self) -> None:
         h = {**AUTH, "Content-Type": "application/json", "X-Quobi-Client": "my-app"}

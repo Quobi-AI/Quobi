@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import socket
 import ssl
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,6 +18,12 @@ from .engine import AudioError, TooLong
 from .log import log
 
 MAX_BODY = 64 * 1024 * 1024
+# Connections served at once; more are closed straight away, so slow or idle
+# clients can't exhaust the daemon's threads.
+MAX_CONNECTIONS = 32
+# Time a client gets for the TLS handshake, headers and body together. Lifted
+# once the body has arrived, so a long dictation still has time to process.
+CONNECTION_DEADLINE_SEC = 120.0
 _CLIENT_MAX = 64
 
 _CORS = {
@@ -55,7 +62,34 @@ class _Server(ThreadingHTTPServer):
         self.token = token
         self.engine = engine
         self.version = version
+        self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        self._count_lock = threading.Lock()
+        self.active_connections = 0
         super().__init__(addr, handler)
+
+    def process_request(self, request, client_address) -> None:
+        if not self._slots.acquire(blocking=False):
+            log().debug("api: connection limit reached; dropping %s", client_address[0])
+            self.shutdown_request(request)
+            return
+        with self._count_lock:
+            self.active_connections += 1
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._release()
+
+    def _release(self) -> None:
+        with self._count_lock:
+            self.active_connections -= 1
+        self._slots.release()
 
     def handle_error(self, request, client_address) -> None:
         # Failed TLS handshakes, dropped clients, timeouts: log quietly instead
@@ -72,8 +106,33 @@ class _Handler(BaseHTTPRequestHandler):
     # Per-connection socket timeout: a client that stalls (no TLS handshake,
     # half-sent request) only ties up its own thread, and not forever.
     timeout = 30
+    deadline = CONNECTION_DEADLINE_SEC
+    _timer: threading.Timer | None = None
+
+    def _expire(self) -> None:
+        # Unblocks any pending read; the handler then fails and the thread ends.
+        try:
+            self.request.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def _lift_deadline(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+    def finish(self) -> None:
+        self._lift_deadline()
+        try:
+            super().finish()
+        except OSError:
+            pass
 
     def setup(self) -> None:
+        self._timer = threading.Timer(self.deadline, self._expire)
+        self._timer.daemon = True
+        self._timer.name = "api-deadline"
+        self._timer.start()
         self.request.settimeout(self.timeout)
         if isinstance(self.request, ssl.SSLSocket):
             # Handshake here, in this connection's thread, not in the accept loop.
@@ -125,7 +184,11 @@ class _Handler(BaseHTTPRequestHandler):
             raise _HttpError(400, "bad_request", "Content-Length is negative.")
         if n > MAX_BODY:
             raise _HttpError(413, "too_large", "The request body is larger than 64 MiB.")
-        return self.rfile.read(n)
+        body = self.rfile.read(n)
+        if len(body) < n:
+            raise _HttpError(400, "bad_request", "The request body was cut short.")
+        self._lift_deadline()
+        return body
 
     def _client(self) -> str:
         return (self.headers.get("X-Quobi-Client") or "unknown").strip()[:_CLIENT_MAX] or "unknown"
@@ -201,6 +264,10 @@ class ApiServer:
             self._httpd.socket = ssl_context.wrap_socket(
                 self._httpd.socket, server_side=True, do_handshake_on_connect=False)
         self._thread: threading.Thread | None = None
+
+    @property
+    def active_connections(self) -> int:
+        return self._httpd.active_connections
 
     @property
     def port(self) -> int:
