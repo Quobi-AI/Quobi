@@ -146,6 +146,21 @@ scratch_enabled = true
 level = "INFO"
 # Log file path. Use ~ for $HOME. Empty string = stderr only.
 file = "~/.local/state/voice-type/voice-type.log"
+
+[api]
+# Dictation API for other apps on your network. Linux only; see
+# docs/INTEGRATION.md. Off unless you turn it on (Settings -> Developer API).
+enabled = false
+# Address to listen on. "0.0.0.0" = reachable from other machines on the LAN.
+host = "0.0.0.0"
+port = 7393
+# Access token every request must send. Generated when the API first starts.
+token = ""
+# true = HTTPS (needed by apps served over https://), false = plain HTTP.
+tls = true
+# Optional PEM certificate and key. Empty = Quobi's own self-signed certificate.
+cert = ""
+key = ""
 """
 
 
@@ -245,6 +260,17 @@ class LogConfig:
 
 
 @dataclass
+class ApiConfig:
+    enabled: bool = False
+    host: str = "0.0.0.0"
+    port: int = 7393
+    token: str = ""
+    tls: bool = True
+    cert: str = ""
+    key: str = ""
+
+
+@dataclass
 class Config:
     hotkey: HotkeyConfig = field(default_factory=HotkeyConfig)
     audio: AudioConfig = field(default_factory=AudioConfig)
@@ -256,6 +282,7 @@ class Config:
     history: HistoryConfig = field(default_factory=HistoryConfig)
     voice_commands: VoiceCommandsConfig = field(default_factory=VoiceCommandsConfig)
     log: LogConfig = field(default_factory=LogConfig)
+    api: ApiConfig = field(default_factory=ApiConfig)
     config_path: Path = field(default_factory=lambda: Path("."))
 
 
@@ -284,40 +311,72 @@ def discover_local_models() -> list[Path]:
                   key=lambda p: p.stat().st_mtime, reverse=True)
 
 
-def set_cleanup_keys(updates: dict) -> None:
-    """Persist key=value pairs into the [cleanup] section of config.toml in place,
-    preserving comments and every other section. Used by the GUI model picker."""
-    cfg_file = user_config_dir() / "config.toml"
+def _toml_value(v: str | int | bool) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    escaped = str(v).replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def set_section_keys(
+    section: str, updates: dict, cfg_file: Path | None = None
+) -> None:
+    """Persist key=value pairs into one [section] of config.toml in place,
+    preserving comments and every other section. Appends the section if the
+    file doesn't have it yet."""
+    if cfg_file is None:
+        cfg_file = user_config_dir() / "config.toml"
     if not cfg_file.exists():
         return
     lines = cfg_file.read_text(encoding="utf-8").splitlines()
     out: list[str] = []
-    in_cleanup = False
+    header = f"[{section}]"
+    in_section = False
+    found = False
     seen: set = set()
 
-    def flush_remaining():
+    def flush_remaining() -> None:
+        # Insert leftovers before trailing blank lines so sections stay spaced.
+        tail: list[str] = []
+        while out and not out[-1].strip():
+            tail.append(out.pop())
         for k, v in updates.items():
             if k not in seen:
-                out.append(f'{k} = "{v}"'); seen.add(k)
+                out.append(f"{k} = {_toml_value(v)}"); seen.add(k)
+        out.extend(tail)
 
     for line in lines:
         s = line.strip()
         if s.startswith("[") and s.endswith("]"):
-            if in_cleanup:                       # leaving [cleanup]: write leftovers
+            if in_section:                       # leaving the section: write leftovers
                 flush_remaining()
-            in_cleanup = (s == "[cleanup]")
+            in_section = (s == header)
+            found = found or in_section
             out.append(line)
             continue
-        if in_cleanup:
+        if in_section:
             m = re.match(r"\s*([A-Za-z0-9_]+)\s*=", line)
             if m and m.group(1) in updates and m.group(1) not in seen:
                 k = m.group(1)
-                out.append(f'{k} = "{updates[k]}"'); seen.add(k)
+                out.append(f"{k} = {_toml_value(updates[k])}"); seen.add(k)
                 continue
         out.append(line)
-    if in_cleanup:                               # [cleanup] was the last section
+    if in_section:                               # section was the last one
+        flush_remaining()
+    if not found:
+        if out and out[-1].strip():
+            out.append("")
+        out.append(header)
         flush_remaining()
     cfg_file.write_text("\n".join(out) + "\n", encoding="utf-8")
+
+
+def set_cleanup_keys(updates: dict) -> None:
+    """Persist key=value pairs into the [cleanup] section of config.toml.
+    Used by the GUI model picker."""
+    set_section_keys("cleanup", updates)
 
 
 def _candidate_paths() -> list[Path]:
@@ -361,4 +420,5 @@ def load() -> Config:
     _apply(cfg.history, raw.get("history", {}) or {})
     _apply(cfg.voice_commands, raw.get("voice_commands", {}) or {})
     _apply(cfg.log, raw.get("log", {}) or {})
+    _apply(cfg.api, raw.get("api", {}) or {})
     return cfg
