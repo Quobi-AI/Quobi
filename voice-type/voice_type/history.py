@@ -30,10 +30,12 @@ class History:
         audio: str = "",
         error: str = "",
         dictation_id: str = "",
+        source: str = "hotkey",
+        client: str = "",
     ) -> None:
         # Record failures even with empty text — they're the whole point of
         # the retry feature. Only skip truly empty *successful* dictations.
-        if status == "ok" and not (raw or cleaned) and kind == "dictation":
+        if status == "ok" and not (raw or cleaned) and kind in ("dictation", "clean"):
             return
         rec = {
             "id": dictation_id or f"{int(time.time() * 1000)}",
@@ -45,6 +47,8 @@ class History:
             "cleaned": cleaned,
             "audio": audio,
             "error": error,
+            "source": source,
+            "client": client,
         }
         line = json.dumps(rec, ensure_ascii=False) + "\n"
         try:
@@ -74,6 +78,8 @@ class History:
                     rec.setdefault("audio", "")
                     rec.setdefault("error", "")
                     rec.setdefault("id", "")
+                    rec.setdefault("source", "hotkey")
+                    rec.setdefault("client", "")
                     out.append(rec)
         except FileNotFoundError:
             return []
