@@ -62,6 +62,7 @@ class Formatter:
         self._max_tokens = max_tokens
         self._temperature = temperature
         self._system_prompt = cleanup_prompt(style)
+        self._style_prompts: dict[str, str] = {}
         self._session = requests.Session()
         self._completion_url = completion_url
 
@@ -78,12 +79,14 @@ class Formatter:
             "</transcript>"
         )
 
-    def clean(self, raw: str) -> str:
+    def clean(self, raw: str, style: str | None = None) -> str:
+        """Clean `raw`. `style` overrides the constructor's style for this call
+        (the API asks per request); None keeps the configured one."""
         if not raw.strip():
             return ""
         wrapped = self._wrap(raw)
         t0 = time.monotonic()
-        text = self._clean_local(wrapped)
+        text = self._clean_local(wrapped, self._prompt_for(style))
         text = self._postprocess(text)
         log().debug("llm %.0fms -> %dch", (time.monotonic() - t0) * 1000, len(text))
         return text
@@ -100,10 +103,18 @@ class Formatter:
             return ""
         return text
 
-    def _clean_local(self, wrapped: str) -> str:
+    def _prompt_for(self, style: str | None) -> str:
+        if style is None:
+            return self._system_prompt
+        prompt = self._style_prompts.get(style)
+        if prompt is None:
+            prompt = self._style_prompts[style] = cleanup_prompt(style)
+        return prompt
+
+    def _clean_local(self, wrapped: str, system_prompt: str) -> str:
         # Qwen3.5 ChatML with the think block pre-closed == enable_thinking=False.
         prompt = (
-            f"<|im_start|>system\n{self._system_prompt}<|im_end|>\n"
+            f"<|im_start|>system\n{system_prompt}<|im_end|>\n"
             f"<|im_start|>user\n{wrapped}<|im_end|>\n"
             "<|im_start|>assistant\n<think>\n\n</think>\n\n"
         )

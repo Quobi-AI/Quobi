@@ -49,6 +49,11 @@ export function DictationEntry({
       {/* time gutter */}
       <span className="mt-1 w-12 shrink-0 select-text text-right font-mono text-[10px] text-fg-faint">
         {clockTime(entry.ts)}
+        {entry.source === "api" && (
+          <span className="block truncate" title={`Sent by ${entry.client || "an app"} through the Developer API`}>
+            {entry.client || "api"}
+          </span>
+        )}
       </span>
 
       <div className="min-w-0 flex-1">

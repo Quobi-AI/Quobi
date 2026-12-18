@@ -22,8 +22,15 @@ pub struct Entry {
     pub audio: String,
     #[serde(default)]
     pub error: String,
+    /// "hotkey" or "api" (older records have none: hotkey).
+    #[serde(default = "default_source")]
+    pub source: String,
+    /// The app that sent an API dictation (its X-Quobi-Client header).
+    #[serde(default)]
+    pub client: String,
 }
 
+fn default_source() -> String { "hotkey".into() }
 fn default_kind() -> String { "dictation".into() }
 fn default_status() -> String { "ok".into() }
 

@@ -144,7 +144,7 @@ def main() -> int:
     #   0.8b -> verbatim;  2b -> verbatim, tidy;  4b -> verbatim, tidy, formatted.
     # Clamp a too-ambitious configured style DOWN to the model's cap so the output
     # stays sane (a small model asked for "formatted" produces garbage).
-    _STYLE_RANK = {"verbatim": 0, "tidy": 1, "formatted": 2}
+    from .engine import _STYLE_RANK
 
     def _model_style_cap(path: str) -> str:
         p = (path or "").lower()
@@ -287,6 +287,14 @@ def main() -> int:
             llm_server.stop()
         return 5
 
+    # Dictation API for other apps on the LAN (Linux, opt-in). It shares the
+    # loaded models and transcribe pool; a failure here never stops dictation.
+    from .api_setup import start_api
+    from .engine import Engine
+    engine = Engine(cfg, whisper, pipeline.transcribe_pool, lambda: pipeline.formatter,
+                    history, style_cap=cap)
+    api = start_api(cfg, engine, __version__, _state_dir())
+
     write_readiness(
         ok=True, session=session, de=de,
         output_backend=output_name, hotkey_backend=hotkey_backend,
@@ -296,10 +304,11 @@ def main() -> int:
         f"Ready — {cfg.hotkey.mode} {cfg.hotkey.key} to dictate",
     )
     log().info(
-        "ready. hotkey=%s mode=%s output=%s/%s cleanup=%s overlay=%s",
+        "ready. hotkey=%s mode=%s output=%s/%s cleanup=%s overlay=%s api=%s",
         cfg.hotkey.key, cfg.hotkey.mode, output.name, cfg.output.mode,
         "on" if formatter else "off",
         "on" if cfg.indicator.floating else "off",
+        f"on ({'https' if cfg.api.tls else 'http'}, port {api.port})" if api else "off",
     )
 
     try:
@@ -332,6 +341,8 @@ def main() -> int:
             elif not enabled:
                 report_cleanup("unloaded")
     finally:
+        if api:
+            api.stop()
         listener.stop()
         pipeline.shutdown()
         indicator.stop()

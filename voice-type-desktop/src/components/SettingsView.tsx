@@ -10,6 +10,10 @@ import {
   getAutostart, setAutostart,
   getCleanupState, setCleanupEnabled, type CleanupRuntime,
 } from "../lib/api";
+import {
+  type ApiSettings, type ApiState, getApiSettings, saveApiSettings, getApiState,
+  regenerateApiToken, regenerateApiCert, copyText,
+} from "../lib/api";
 import { KeyCapture } from "./KeyCapture";
 import { openIssue, isReportConfigured } from "../lib/report";
 
@@ -457,6 +461,8 @@ export function SettingsView({
         </p>
       </Section>
 
+      <DeveloperApiSection />
+
       <Section title="Daemon">
         <Row label="Status">
           <span className="font-mono text-[12px] text-fg-soft">
@@ -515,6 +521,194 @@ export function SettingsView({
         </button>
       )}
     </div>
+  );
+}
+
+// Developer API: other apps on the LAN send Quobi audio/text and get cleaned
+// text back (docs/INTEGRATION.md). Linux only. Every change restarts the daemon,
+// which owns the token and certificate and reports back in api-state.json.
+function DeveloperApiSection() {
+  const [cfg, setCfg] = useState<ApiSettings | null>(null);
+  const [state, setState] = useState<ApiState | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [copied, setCopied] = useState("");
+  const [confirmToken, setConfirmToken] = useState(false);
+  const [port, setPort] = useState("");
+
+  async function refresh() {
+    const c = await getApiSettings();
+    setCfg(c);
+    setPort((p) => p || String(c.port));
+    try {
+      setState(await getApiState());
+    } catch {
+      setState(null);
+    }
+  }
+
+  useEffect(() => {
+    refresh();
+    const t = setInterval(refresh, 2000); // picks up the daemon's restart
+    return () => clearInterval(t);
+  }, []);
+
+  if (!cfg || !cfg.supported) return null;
+
+  async function apply(change: () => Promise<void>) {
+    setBusy(true);
+    setError("");
+    try {
+      await change();
+      await restartDaemon();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setTimeout(() => setBusy(false), 1600);
+      refresh();
+    }
+  }
+
+  function commitPort() {
+    if (!cfg) return;
+    const n = Number(port);
+    if (!Number.isInteger(n) || n < 1024 || n > 65535) {
+      setError("Use a port from 1024 to 65535.");
+      setPort(String(cfg.port));
+      return;
+    }
+    if (n !== cfg.port) apply(() => saveApiSettings(cfg.enabled, cfg.tls, n));
+  }
+
+  async function copy(label: string, text: string) {
+    await copyText(text);
+    setCopied(label);
+    setTimeout(() => setCopied(""), 1100);
+  }
+
+  async function openTrust(url: string) {
+    const { openUrl } = await import("@tauri-apps/plugin-opener");
+    await openUrl(`${url}/`);
+  }
+
+  const running = state?.state === "running";
+  const urls = running ? state?.urls ?? [] : [];
+  const tokenShown = cfg.token ? `••••••••${cfg.token.slice(-4)}` : "created when the API starts";
+
+  return (
+    <Section title="Developer API">
+      <p className="mb-2 text-[12px] leading-relaxed text-fg-soft">
+        Let other apps on your network, like a web console, send Quobi audio or text and get
+        cleaned text back. See docs/INTEGRATION.md in the Quobi repo.
+      </p>
+      <Row label="API">
+        <button
+          role="switch"
+          aria-checked={cfg.enabled}
+          disabled={busy}
+          onClick={() => apply(() => saveApiSettings(!cfg.enabled, cfg.tls, cfg.port))}
+          className={`relative h-5 w-9 shrink-0 rounded-full transition-colors ${
+            cfg.enabled ? "bg-accent" : "bg-line"
+          }`}
+        >
+          <span
+            className={`absolute top-0.5 h-4 w-4 rounded-full bg-white transition-all ${
+              cfg.enabled ? "left-[18px]" : "left-0.5"
+            }`}
+          />
+        </button>
+      </Row>
+      {cfg.enabled && (
+        <>
+          <Row label="Mode">
+            <Toggle
+              options={["https", "http"]}
+              labels={{ https: "HTTPS", http: "HTTP" }}
+              value={cfg.tls ? "https" : "http"}
+              onChange={(v) => {
+                if ((v === "https") !== cfg.tls) apply(() => saveApiSettings(true, v === "https", cfg.port));
+              }}
+            />
+          </Row>
+          <p className="pb-1 text-[11px] text-fg-soft">Use HTTPS if your app's page is https://.</p>
+          <Row label="Port">
+            <input
+              value={port}
+              inputMode="numeric"
+              onChange={(e) => setPort(e.target.value.replace(/[^0-9]/g, ""))}
+              onBlur={commitPort}
+              onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }}
+              className="w-20 rounded border border-line bg-surface px-2 py-1 text-right font-mono text-[12px] text-fg"
+            />
+          </Row>
+          <div className="border-b border-line py-2.5">
+            <span className="text-[13px] text-fg">URL</span>
+            {busy || !state ? (
+              <p className="mt-1 font-mono text-[11px] text-fg-faint">restarting…</p>
+            ) : running ? (
+              urls.map((u) => (
+                <div key={u} className="mt-1 flex items-center justify-between gap-2">
+                  <span className="truncate select-text font-mono text-[11px] text-fg-soft">{u}</span>
+                  <span className="flex shrink-0 gap-3 font-mono text-[11px]">
+                    {state.scheme === "https" && (
+                      <button className="text-fg-faint hover:text-accent" onClick={() => openTrust(u)}>
+                        trust certificate ↗
+                      </button>
+                    )}
+                    <button className="text-fg-faint hover:text-accent" onClick={() => copy(u, u)}>
+                      {copied === u ? "copied" : "copy"}
+                    </button>
+                  </span>
+                </div>
+              ))
+            ) : (
+              <p className="mt-1 font-mono text-[11px] text-fg-faint">
+                {state.state === "error" ? "not running" : "starts with the daemon"}
+              </p>
+            )}
+          </div>
+          <Row label="Token">
+            <span className="flex items-center gap-3 font-mono text-[11px]">
+              <span className="text-fg-soft">{tokenShown}</span>
+              {cfg.token && (
+                <button className="text-fg-faint hover:text-accent" onClick={() => copy("token", cfg.token)}>
+                  {copied === "token" ? "copied" : "copy"}
+                </button>
+              )}
+              {cfg.token && !confirmToken && (
+                <button className="text-fg-faint hover:text-accent" onClick={() => setConfirmToken(true)}>
+                  regenerate
+                </button>
+              )}
+            </span>
+          </Row>
+          {confirmToken && (
+            <p className="py-1.5 text-[11px] text-fg-soft">
+              Apps using the old token will stop working.{" "}
+              <button
+                className="text-accent"
+                onClick={() => { setConfirmToken(false); apply(regenerateApiToken); }}
+              >
+                Regenerate
+              </button>{" "}
+              <button className="text-fg-faint" onClick={() => setConfirmToken(false)}>Cancel</button>
+            </p>
+          )}
+          {cfg.tls && !cfg.custom_cert && (
+            <button
+              disabled={busy}
+              onClick={() => apply(regenerateApiCert)}
+              className="mt-2 font-mono text-[11px] text-fg-faint transition-colors hover:text-accent"
+            >
+              Regenerate certificate (after a network address change)
+            </button>
+          )}
+        </>
+      )}
+      {(error || state?.state === "error") && (
+        <p className="mt-1.5 text-[11px] leading-relaxed text-accent">{error || state?.error}</p>
+      )}
+    </Section>
   );
 }
 

@@ -7,6 +7,7 @@
 mod paths;
 mod status;
 mod history;
+mod api_settings;
 mod settings;
 mod daemonctl;
 mod readiness;
@@ -47,6 +48,11 @@ pub fn run() {
             settings::save_cleanup_settings,
             settings::discover_local_models,
             settings::restart_daemon,
+            api_settings::get_api_settings,
+            api_settings::save_api_settings,
+            api_settings::regenerate_api_token,
+            api_settings::regenerate_api_cert,
+            api_settings::get_api_state,
             settings::get_autostart,
             settings::set_autostart,
             daemonctl::reset_keyboard,
