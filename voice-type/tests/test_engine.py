@@ -46,14 +46,6 @@ def make_wav(seconds: float, rate: int = 16000, channels: int = 1,
     return buf.getvalue()
 
 
-def wav_header_only(seconds: float, rate: int = 16000) -> bytes:
-    """A WAV whose header claims `seconds` of audio, without building it."""
-    data_len = int(seconds * rate) * 2
-    return (b"RIFF" + struct.pack("<I", 36 + data_len) + b"WAVE"
-            + b"fmt " + struct.pack("<IHHIIHH", 16, 1, 1, rate, rate * 2, 2, 16)
-            + b"data" + struct.pack("<I", data_len) + b"\x00" * 3200)
-
-
 class StubTranscriber:
     def __init__(self, text: str = "hello world", fail: bool = False) -> None:
         self.text = text
@@ -133,9 +125,29 @@ class SplitWavTest(unittest.TestCase):
         with self.assertRaises(E.AudioError):
             E.split_wav(make_wav(0.0), 6.0)
 
-    def test_split_wav_too_long(self) -> None:
+    def test_split_wav_streamed_header_sizes(self) -> None:
+        """arecord/ffmpeg writing to a pipe can't seek back, so the RIFF and
+        data sizes are placeholders (0 or 0xFFFFFFFF). Use the real data."""
+        real = make_wav(2.0)
+        pcm = real[44:]
+        for placeholder in (0, 0xFFFFFFFF):
+            wav = (b"RIFF" + struct.pack("<I", placeholder) + b"WAVE"
+                   + b"fmt " + struct.pack("<IHHIIHH", 16, 1, 1, 16000, 32000, 2, 16)
+                   + b"LIST" + struct.pack("<I", 4) + b"INFO"
+                   + b"data" + struct.pack("<I", placeholder) + pcm)
+            chunks, dur = E.split_wav(wav, 6.0)
+            self.assertAlmostEqual(dur, 2.0, places=2, msg=f"placeholder={placeholder:#x}")
+            self.assertEqual(len(chunks), 1)
+            self.assertGreater(E.mean_amplitude(wav), 4000)
+
+    def test_split_wav_too_long_by_real_data(self) -> None:
+        """A placeholder header can't hide audio over the limit."""
+        frames = b"\x00\x00" * (16000 * 301)
+        wav = (b"RIFF" + struct.pack("<I", 0) + b"WAVE"
+               + b"fmt " + struct.pack("<IHHIIHH", 16, 1, 1, 16000, 32000, 2, 16)
+               + b"data" + struct.pack("<I", 0) + frames)
         with self.assertRaises(E.TooLong):
-            E.split_wav(wav_header_only(301.0), 6.0)
+            E.split_wav(wav, 6.0)
 
     def test_mean_amplitude(self) -> None:
         self.assertEqual(E.mean_amplitude(make_wav(1.0, amplitude=0)), 0.0)
@@ -226,6 +238,37 @@ class DictateTest(unittest.TestCase):
         self.assertEqual(eng.ready(), {"stt": "ready", "cleanup": "loaded"})
         eng2, _ = make_engine(formatter=None)
         self.assertEqual(eng2.ready()["cleanup"], "unloaded")
+
+
+class SharedPoolTest(unittest.TestCase):
+    def test_hotkey_chunk_not_starved_by_long_api_clip(self) -> None:
+        """A hotkey chunk submitted while a long API clip is transcribing
+        waits for at most about one API chunk, not the whole clip."""
+        import time as _t
+
+        class Serial(StubTranscriber):
+            # Like ParakeetTranscriber: one decode at a time behind a lock.
+            def __init__(self):
+                super().__init__()
+                self.decode_lock = threading.Lock()
+
+            def transcribe(self, wav_bytes):
+                with self.decode_lock:
+                    _t.sleep(0.1)
+                return "x"
+
+        tr = Serial()
+        cfg = Config()
+        pool = ThreadPoolExecutor(max_workers=4)
+        eng = E.Engine(cfg, tr, pool, lambda: None, StubHistory(), style_cap="formatted")
+        api = threading.Thread(target=eng.dictate, args=(make_wav(60.0, amplitude=0), None, "t"))
+        api.start()
+        _t.sleep(0.15)
+        t0 = _t.monotonic()
+        pool.submit(tr.transcribe, b"hotkey").result(timeout=10)
+        waited = _t.monotonic() - t0
+        api.join()
+        self.assertLess(waited, 0.45, f"hotkey chunk waited {waited:.2f}s")
 
 
 class CleanTest(unittest.TestCase):

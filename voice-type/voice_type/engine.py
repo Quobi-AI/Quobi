@@ -8,6 +8,7 @@ touches the indicator, and API audio is never written to disk.
 from __future__ import annotations
 
 import io
+import struct
 import time
 import wave
 from concurrent.futures import ThreadPoolExecutor
@@ -49,24 +50,48 @@ class Result:
 
 
 def _read_wav(wav_bytes: bytes) -> tuple[tuple[int, int, int], bytes, int]:
-    try:
-        with wave.open(io.BytesIO(wav_bytes), "rb") as w:
-            params = (w.getnchannels(), w.getsampwidth(), w.getframerate())
-            nframes = w.getnframes()
-            if params[1] != 2:
-                raise AudioError(f"expected 16-bit PCM WAV, got {params[1] * 8}-bit")
-            if nframes <= 0 or params[2] <= 0:
-                raise AudioError("the WAV has no audio")
-            if nframes / params[2] > MAX_AUDIO_SEC:
-                raise TooLong(f"audio is longer than {MAX_AUDIO_SEC} seconds")
-            frames = w.readframes(nframes)
-    except (wave.Error, EOFError) as e:
-        raise AudioError(f"not a readable WAV: {e}") from e
-    frame_size = params[0] * params[1]
+    """Parse a PCM WAV: ((channels, sample_width, rate), frames, n_frames).
+
+    Reads the RIFF chunks itself rather than trusting the header sizes:
+    WAVs streamed to a pipe (arecord, ffmpeg) can't seek back to fill them in
+    and carry placeholders (0 or 0xFFFFFFFF). The frame count always comes
+    from the audio actually sent."""
+    b = wav_bytes
+    if len(b) < 12 or b[0:4] != b"RIFF" or b[8:12] != b"WAVE":
+        raise AudioError("not a WAV file (expected a RIFF/WAVE header)")
+    pos, fmt, frames = 12, None, None
+    while pos + 8 <= len(b):
+        cid = b[pos:pos + 4]
+        size = struct.unpack("<I", b[pos + 4:pos + 8])[0]
+        body = pos + 8
+        if cid == b"fmt ":
+            if size < 16 or body + 16 > len(b):
+                raise AudioError("the WAV's format chunk is truncated")
+            tag, channels, rate, _, _, bits = struct.unpack("<HHIIHH", b[body:body + 16])
+            if tag not in (1, 0xFFFE):
+                raise AudioError("expected PCM WAV audio")
+            fmt = (channels, bits // 8, rate)
+        elif cid == b"data":
+            if fmt is None:
+                raise AudioError("the WAV has no format chunk before its audio")
+            end = len(b) if size in (0, 0xFFFFFFFF) or body + size > len(b) else body + size
+            frames = b[body:end]
+            break
+        pos = body + size + (size & 1)
+    if fmt is None or frames is None:
+        raise AudioError("the WAV has no audio")
+    channels, width, rate = fmt
+    if width != 2:
+        raise AudioError(f"expected 16-bit PCM WAV, got {width * 8}-bit")
+    if channels <= 0 or rate <= 0:
+        raise AudioError("the WAV's format is invalid")
+    frame_size = channels * width
     n = len(frames) // frame_size
     if n <= 0:
         raise AudioError("the WAV has no audio")
-    return params, frames[: n * frame_size], n
+    if n / rate > MAX_AUDIO_SEC:
+        raise TooLong(f"audio is longer than {MAX_AUDIO_SEC} seconds")
+    return fmt, frames[: n * frame_size], n
 
 
 def _write_wav(params: tuple[int, int, int], frames: bytes) -> bytes:
@@ -140,13 +165,15 @@ class Engine:
         t0 = time.monotonic()
         style = self._resolve_style(style)
         chunks, duration = split_wav(wav_bytes, self._cfg.audio.chunk_sec)
-        futures = [self._pool.submit(self._transcriber.transcribe, c) for c in chunks]
         timeout = self._cfg.transcribe.timeout_sec + 5
         parts: list[str] = []
         errors: list[str] = []
-        for i, f in enumerate(futures):
+        # One chunk in flight at a time: the recognizer decodes serially anyway,
+        # and this keeps the shared pool's queue short, so a hotkey chunk never
+        # waits behind a whole uploaded clip.
+        for i, c in enumerate(chunks):
             try:
-                parts.append(f.result(timeout=timeout))
+                parts.append(self._pool.submit(self._transcriber.transcribe, c).result(timeout=timeout))
             except Exception as e:  # noqa: BLE001
                 log().error("api chunk %d failed: %s", i, e)
                 errors.append(str(e))
