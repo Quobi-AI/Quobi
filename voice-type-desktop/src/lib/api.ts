@@ -27,6 +27,8 @@ export interface Entry {
   cleaned: string;
   audio: string;
   error: string;
+  source: string;   // "hotkey" | "api"
+  client: string;   // the app that sent an API dictation
 }
 
 const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -148,6 +150,48 @@ export const setParakeetVariant = (variant: ParakeetVariant): Promise<void> =>
 export const restartDaemon = (): Promise<void> =>
   inTauri ? invoke<void>("restart_daemon") : Promise.resolve();
 
+// Developer API: lets other apps on the LAN send audio/text to Quobi. Linux
+// only. The daemon owns the token and certificate; these edit config.toml
+// ([api]) and read the api-state.json the daemon writes. Apply = restart.
+export interface ApiSettings {
+  supported: boolean;
+  enabled: boolean;
+  tls: boolean;
+  port: number;
+  token: string;
+  custom_cert: boolean;
+}
+export interface ApiState {
+  state: "off" | "running" | "error";
+  scheme?: "https" | "http";
+  port?: number;
+  urls?: string[];
+  error?: string | null;
+}
+const mockApi: ApiSettings = {
+  supported: true, enabled: false, tls: true, port: 7393, token: "", custom_cert: false,
+};
+export const getApiSettings = (): Promise<ApiSettings> =>
+  inTauri ? invoke<ApiSettings>("get_api_settings") : Promise.resolve({ ...mockApi });
+export const saveApiSettings = (enabled: boolean, tls: boolean, port: number): Promise<void> => {
+  if (inTauri) return invoke<void>("save_api_settings", { enabled, tls, port });
+  Object.assign(mockApi, { enabled, tls, port, token: mockApi.token || "0123456789abcdef" });
+  return Promise.resolve();
+};
+export const regenerateApiToken = (): Promise<void> =>
+  inTauri ? invoke<void>("regenerate_api_token") : Promise.resolve();
+export const regenerateApiCert = (): Promise<void> =>
+  inTauri ? invoke<void>("regenerate_api_cert") : Promise.resolve();
+export const getApiState = (): Promise<ApiState> =>
+  inTauri
+    ? invoke<ApiState>("get_api_state")
+    : Promise.resolve(
+        mockApi.enabled
+          ? { state: "running", scheme: mockApi.tls ? "https" : "http", port: mockApi.port,
+              urls: [`${mockApi.tls ? "https" : "http"}://192.0.2.10:${mockApi.port}`], error: null }
+          : { state: "off" },
+      );
+
 // "Start dictation on login" — writes/removes the autostart entry so the daemon
 // comes back after a reboot.
 export const getAutostart = (): Promise<boolean> =>
@@ -236,33 +280,33 @@ const MOCK_HISTORY: Entry[] = [
     id: "1", ts: ago(3), kind: "dictation", status: "ok", duration: 4.2,
     raw: "um so basically I think we should ship the the beta on friday you know",
     cleaned: "So basically, I think we should ship the beta on Friday.",
-    audio: "/x.wav", error: "",
+    audio: "/x.wav", error: "", source: "hotkey", client: "",
   },
   {
     id: "2", ts: ago(28), kind: "dictation", status: "ok", duration: 2.1,
     raw: "send him the file at john dot doe at gmail dot com",
     cleaned: "Send him the file at john.doe@gmail.com.",
-    audio: "/x.wav", error: "",
+    audio: "", error: "", source: "api", client: "dev-console",
   },
   {
     id: "3", ts: ago(55), kind: "dictation", status: "failed", duration: 3.6,
-    raw: "", cleaned: "", audio: "/x.wav", error: "no speech detected",
+    raw: "", cleaned: "", audio: "/x.wav", error: "no speech detected", source: "hotkey", client: "",
   },
   {
     id: "4", ts: ago(60 * 26), kind: "dictation", status: "ok", duration: 6.8,
     raw: "let's meet tuesday no wednesday at five to go over the the numbers",
     cleaned: "Let's meet Wednesday at five to go over the numbers.",
-    audio: "/x.wav", error: "",
+    audio: "/x.wav", error: "", source: "hotkey", client: "",
   },
   {
     id: "5", ts: ago(60 * 50), kind: "dictation", status: "ok", duration: 1.4,
     raw: "this is honestly really clean now", cleaned: "This is honestly really clean now.",
-    audio: "", error: "",
+    audio: "", error: "", source: "hotkey", client: "",
   },
   {
     id: "6", ts: ago(60 * 72), kind: "dictation", status: "ok", duration: 9.1,
     raw: "the path is home slash user slash projects new line thanks",
     cleaned: "The path is home/user/projects\nThanks.",
-    audio: "/x.wav", error: "",
+    audio: "/x.wav", error: "", source: "hotkey", client: "",
   },
 ];
