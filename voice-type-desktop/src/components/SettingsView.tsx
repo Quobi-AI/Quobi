@@ -90,7 +90,7 @@ export function SettingsView({
   const [sPct, setSPct] = useState<number | null>(null);
   const [sError, setSError] = useState("");
   // "Start dictation on login".
-  const [autostart, setAutostartState] = useState(true);
+  const [autostart, setAutostartState] = useState(false);
 
   // Authoritative re-check of which Quill tiers are on disk — SETS the full set
   // (not just adds), so a model deleted from disk drops out and its download

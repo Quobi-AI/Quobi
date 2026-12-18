@@ -72,6 +72,12 @@ pub fn readiness_json() -> PathBuf {
     state_dir().join("readiness.json")
 }
 
+/// Present while the latest dictation came back silent; names the input the
+/// daemon recorded from. Written and removed by the daemon (readiness.py).
+pub fn mic_issue_json() -> PathBuf {
+    state_dir().join("mic-issue.json")
+}
+
 /// Stable path of the privileged setup helper (`quobi-setup`), copied out of the
 /// app bundle on first run so the GUI can `pkexec` it from a fixed location
 /// rather than the AppImage's ephemeral mount.

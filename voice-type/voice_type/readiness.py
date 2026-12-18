@@ -107,3 +107,40 @@ def write_readiness(
         tmp.replace(p)  # atomic on POSIX
     except OSError as e:
         log().debug("could not write readiness.json: %s", e)
+
+
+# ---------------------------------------------------------------------------
+# Runtime mic check. Unlike readiness.json (written once per startup), this
+# tracks the latest dictation: the daemon writes mic-issue.json when a
+# recording comes back silent, naming the input it listened to, and removes it
+# once a dictation hears speech. The GUI shows it as a card while it exists.
+# ---------------------------------------------------------------------------
+
+
+def mic_issue_path() -> Path:
+    return _state_dir() / "mic-issue.json"
+
+
+def write_mic_issue(*, device: str | None, mean_amplitude: float) -> None:
+    """Record that the last dictation was silent. Best-effort."""
+    payload = {
+        "ts": int(time.time()),
+        "device": device,
+        "mean_amplitude": round(float(mean_amplitude), 1),
+    }
+    try:
+        p = mic_issue_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2))
+        tmp.replace(p)
+    except OSError as e:
+        log().debug("could not write mic-issue.json: %s", e)
+
+
+def clear_mic_issue() -> None:
+    """Drop the silent-mic record (the mic is hearing speech again). Best-effort."""
+    try:
+        mic_issue_path().unlink(missing_ok=True)
+    except OSError as e:
+        log().debug("could not remove mic-issue.json: %s", e)

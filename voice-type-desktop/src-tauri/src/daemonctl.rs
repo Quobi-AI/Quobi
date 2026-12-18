@@ -67,6 +67,39 @@ pub fn is_running() -> bool {
     }
 }
 
+/// When the longest-running daemon process started, as a Unix timestamp. `None`
+/// if no daemon runs, or on Windows (not needed there: see readiness.rs).
+pub fn started_at() -> Option<i64> {
+    #[cfg(windows)]
+    {
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        // Same process-name match as is_running (`pgrep -x voice-type`).
+        let out = Command::new("ps")
+            .args(["-C", "voice-type", "-o", "etimes="])
+            .output()
+            .ok()?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs() as i64;
+        oldest_start(now, &String::from_utf8_lossy(&out.stdout))
+    }
+}
+
+/// Start time of the oldest process in `ps -o etimes=` output (elapsed seconds,
+/// one process per line), given the current Unix time.
+#[cfg_attr(windows, allow(dead_code))]
+fn oldest_start(now: i64, etimes: &str) -> Option<i64> {
+    etimes
+        .lines()
+        .filter_map(|l| l.trim().parse::<i64>().ok())
+        .max()
+        .map(|elapsed| now - elapsed)
+}
+
 /// The systemd user unit (generated from the autostart .desktop) — the single
 /// source of truth for the daemon under a systemd login session. Derived from
 /// the autostart file `quobi-daemon.desktop` (each '-' is systemd-escaped \x2d).
@@ -256,9 +289,9 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
 /// First-run install. The app bundle is read-only and, for an AppImage, mounted
 /// at a per-launch `/tmp/.mount_Quobi-XXXX` path that changes every boot — so we
 /// copy the daemon + llama-server out to STABLE user dirs, seed the config to
-/// point at those, and enable autostart the first time. Idempotent: the copies
-/// are skipped once present, and autostart is only force-enabled once (a later
-/// user opt-out in Settings sticks).
+/// point at those. Autostart is NOT enabled here; it stays off until the user
+/// turns on "Start dictation on login" in Settings. Idempotent: the copies are
+/// skipped once present.
 pub fn ensure_install(app: &tauri::AppHandle) {
     use tauri::Manager;
     // Serialize: the setup-hook thread and a Start click can both call this on
@@ -279,9 +312,11 @@ pub fn ensure_install(app: &tauri::AppHandle) {
     #[cfg(not(windows))]
     copy_file_if_changed(&res.join("quobi-setup"), &crate::paths::setup_helper());
 
+    // First run records the marker but does NOT turn on "start on login": installing
+    // Quobi must not make it launch itself at every login. The user opts in from
+    // Settings (set_autostart), and that choice is what get_autostart() reports.
     let marker = crate::paths::data_dir().join(".autostart-initialized");
     if !marker.exists() {
-        let _ = set_autostart(true);
         if let Some(p) = marker.parent() {
             let _ = std::fs::create_dir_all(p);
         }
@@ -433,4 +468,26 @@ fn seed_offline_config(llama_bin: &std::path::Path) {
          [output]\nmode = \"paste\"\nbackend = \"auto\"\n"
     );
     let _ = std::fs::write(&cfg, content);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oldest_start_picks_the_longest_running_process() {
+        // `ps -o etimes=` output: elapsed seconds, right-aligned, one per line.
+        let out = "  86400\n  86399\n";
+        assert_eq!(oldest_start(100_000, out), Some(100_000 - 86_400));
+    }
+
+    #[test]
+    fn oldest_start_is_none_without_processes() {
+        assert_eq!(oldest_start(100_000, ""), None);
+    }
+
+    #[test]
+    fn oldest_start_skips_unparseable_lines() {
+        assert_eq!(oldest_start(1_000, "garbage\n  40\n"), Some(960));
+    }
 }

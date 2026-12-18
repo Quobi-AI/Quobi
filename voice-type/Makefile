@@ -181,6 +181,8 @@ dev: $(VENV)/.deps
 test: $(VENV)/.deps
 	$(VENV_PY) tests/test_evdev_grab.py
 	$(VENV_PY) tests/test_selfcheck.py
+	$(VENV_PY) tests/test_readiness.py
+	$(VENV_PY) tests/test_mic_issue.py
 
 # Run the cleanup-model regression battery through all three styles.
 # Hits Groq directly (needs GROQ_API_KEY in ~/.config/voice-type/.env).

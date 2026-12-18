@@ -6,7 +6,7 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 
-from .audio import Recorder
+from .audio import Recorder, default_input_name
 from .audiostore import AudioStore, combine_wavs, new_dictation_id
 from .config import Config
 from .format import FormatError, Formatter
@@ -14,6 +14,7 @@ from .history import History
 from .indicator import Indicator, State
 from .log import log
 from .output import OutputBackend
+from .readiness import clear_mic_issue, write_mic_issue
 from .transcribe import TranscriptionError
 
 # Phrases recognized as "erase the last paste." Detection runs *after* LLM
@@ -335,16 +336,27 @@ class Pipeline:
                         "voice-type", f"Transcription failed: {msg}", urgent=True
                     )
             elif mean_amp < 80.0:
-                log().warning("mic appears muted (mean amplitude=%.1f)", mean_amp)
+                # Name the device: a silent recording is usually the wrong
+                # default input (e.g. a capture card took over), not a mute.
+                device = default_input_name()
+                log().warning(
+                    "mic appears muted (mean amplitude=%.1f, input=%s)",
+                    mean_amp, device or "unknown",
+                )
+                write_mic_issue(device=device, mean_amplitude=mean_amp)
+                where = f" from {device}" if device else ""
                 self._indicator.notify(
                     "voice-type",
-                    "No audio detected — check your microphone (is it muted?)",
+                    f"No audio detected{where}. Check that it's your microphone "
+                    "and that it isn't muted.",
                     urgent=True,
                 )
             else:
                 log().info("skip empty-transcript (amp=%.1f)", mean_amp)
             self._indicator.set_state(State.IDLE)
             return
+
+        clear_mic_issue()  # the mic heard speech
 
         if errors and self._cfg.indicator.notify_on_error:
             self._indicator.notify(

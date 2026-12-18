@@ -17,7 +17,7 @@ use std::process::Command;
 /// A single actionable readiness problem the panel renders as a card.
 #[derive(Serialize, Clone)]
 pub struct Problem {
-    /// stable id: "install" | "input_group" | "relogin" | "uinput" | "ydotoold" | "daemon"
+    /// stable id: "install" | "input_group" | "relogin" | "uinput" | "ydotoold" | "daemon" | "mic"
     pub code: String,
     /// "error" (blocks dictation) | "warn" (degraded) | "relogin" (fix applied, needs logout)
     pub severity: String,
@@ -50,6 +50,11 @@ pub struct Readiness {
     pub daemon_error_code: Option<String>,
     pub daemon_error_message: Option<String>,
     pub daemon_output_backend: Option<String>,
+
+    // the latest dictation came back silent (from mic-issue.json), and the
+    // input device the daemon was listening to, when it could tell
+    pub mic_issue: bool,
+    pub mic_issue_device: Option<String>,
 
     pub problems: Vec<Problem>,
 }
@@ -195,6 +200,7 @@ fn detect_package_manager() -> String {
 // ---------------------------------------------------------------------------
 
 struct DaemonReport {
+    ts: Option<i64>,
     ok: Option<bool>,
     error_code: Option<String>,
     error_message: Option<String>,
@@ -206,11 +212,41 @@ fn read_daemon_report() -> DaemonReport {
     let v: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
     let s = |val: &serde_json::Value| val.as_str().map(|x| x.to_string());
     DaemonReport {
+        ts: v.get("ts").and_then(|x| x.as_i64()),
         ok: v.get("ok").and_then(|x| x.as_bool()),
         error_code: v.get("error").and_then(|e| e.get("code")).and_then(s),
         error_message: v.get("error").and_then(|e| e.get("message")).and_then(s),
         output_backend: v.get("output_backend").and_then(s),
     }
+}
+
+/// Drop a startup failure that doesn't describe the daemon running now.
+///
+/// readiness.json holds the LAST startup attempt, which isn't always the live
+/// daemon's: a short-lived second launch that failed overwrites it while the
+/// original daemon keeps working. So a failure written after the running
+/// daemon started is stale. A failure written before it started stays: that
+/// daemon is still starting up (a crash loop must not flicker the card off),
+/// or no daemon is running at all.
+fn current_report(report: DaemonReport, daemon_started_at: Option<i64>) -> DaemonReport {
+    let stale = report.ok == Some(false)
+        && matches!((report.ts, daemon_started_at), (Some(ts), Some(started)) if started < ts);
+    if stale {
+        DaemonReport { ts: None, ok: None, error_code: None, error_message: None, output_backend: None }
+    } else {
+        report
+    }
+}
+
+/// The daemon's silent-mic record (mic-issue.json): whether the latest
+/// dictation was silent, and the input device it recorded from if known.
+fn read_mic_issue() -> (bool, Option<String>) {
+    let Ok(text) = std::fs::read_to_string(crate::paths::mic_issue_json()) else {
+        return (false, None);
+    };
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    let device = v.get("device").and_then(|d| d.as_str()).map(|d| d.to_string());
+    (true, device)
 }
 
 // ---------------------------------------------------------------------------
@@ -240,6 +276,40 @@ fn distro_pkg(pm: &str, id: &str) -> String {
 }
 
 fn derive_problems(r: &Readiness) -> Vec<Problem> {
+    let mut problems = setup_problems(r);
+    // A silent mic matters on every platform, so it sits outside the
+    // Linux-Wayland setup checks.
+    if r.mic_issue {
+        problems.push(mic_problem(r.mic_issue_device.as_deref()));
+    }
+    problems
+}
+
+/// The latest dictation recorded silence. Usually the wrong default input
+/// (e.g. a capture card or webcam took over), so name the device it heard.
+fn mic_problem(device: Option<&str>) -> Problem {
+    let detail = match device {
+        Some(d) => format!(
+            "Your last dictation recorded silence from “{d}”, your computer's default \
+             input. If that isn't your microphone, choose the right one in your system's \
+             sound settings, or unmute it. This clears once Quobi hears you."
+        ),
+        None => "Your last dictation recorded silence. Check that your microphone is \
+                 your computer's default input and isn't muted. This clears once Quobi \
+                 hears you."
+            .into(),
+    };
+    Problem {
+        code: "mic".into(),
+        severity: "warn".into(),
+        title: "No sound from your microphone".into(),
+        detail,
+        fix: String::new(),
+    }
+}
+
+/// Fresh-install environment checks (Linux Wayland only).
+fn setup_problems(r: &Readiness) -> Vec<Problem> {
     let mut problems = Vec::new();
     if r.platform != "linux" || r.session == "x11" {
         // On Windows nothing here applies. On X11 the pynput/xdotool path needs
@@ -375,7 +445,8 @@ fn derive_problems(r: &Readiness) -> Vec<Problem> {
 pub fn get_readiness() -> Readiness {
     let platform = if cfg!(windows) { "windows" } else { "linux" }.to_string();
     let user = current_user();
-    let report = read_daemon_report();
+    let report = current_report(read_daemon_report(), crate::daemonctl::started_at());
+    let (mic_issue, mic_issue_device) = read_mic_issue();
 
     let mut r = Readiness {
         platform,
@@ -392,6 +463,8 @@ pub fn get_readiness() -> Readiness {
         daemon_error_code: report.error_code,
         daemon_error_message: report.error_message,
         daemon_output_backend: report.output_backend,
+        mic_issue,
+        mic_issue_device,
         problems: Vec::new(),
     };
     r.problems = derive_problems(&r);
@@ -576,4 +649,114 @@ fn resolve_setup_helper(app: &tauri::AppHandle) -> Option<PathBuf> {
     let res = app.path().resource_dir().ok()?;
     let bundled = res.join("quobi-setup");
     bundled.exists().then_some(bundled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failed_report(ts: i64) -> DaemonReport {
+        DaemonReport {
+            ts: Some(ts),
+            ok: Some(false),
+            error_code: Some("unknown".into()),
+            error_message: Some("xdotool not found".into()),
+            output_backend: None,
+        }
+    }
+
+    #[test]
+    fn failure_written_after_the_running_daemon_started_is_dropped() {
+        // Daemon up since t=1000; a second launch failed at t=2000 and exited.
+        let r = current_report(failed_report(2000), Some(1000));
+        assert_eq!(r.ok, None);
+        assert_eq!(r.error_code, None);
+        assert_eq!(r.error_message, None);
+    }
+
+    #[test]
+    fn failure_is_kept_when_no_daemon_runs() {
+        let r = current_report(failed_report(2000), None);
+        assert_eq!(r.ok, Some(false));
+        assert_eq!(r.error_message.as_deref(), Some("xdotool not found"));
+    }
+
+    #[test]
+    fn failure_is_kept_while_a_newer_daemon_starts_up() {
+        // Crash loop: the last attempt failed at t=2000, the retry started at
+        // t=2005 and hasn't reported yet. Keep showing the failure (no flicker).
+        let r = current_report(failed_report(2000), Some(2005));
+        assert_eq!(r.ok, Some(false));
+    }
+
+    #[test]
+    fn failure_is_kept_when_the_daemon_started_in_the_same_second() {
+        let r = current_report(failed_report(2000), Some(2000));
+        assert_eq!(r.ok, Some(false));
+    }
+
+    #[test]
+    fn failure_without_a_timestamp_is_kept() {
+        let mut rep = failed_report(0);
+        rep.ts = None;
+        let r = current_report(rep, Some(1000));
+        assert_eq!(r.ok, Some(false));
+    }
+
+    fn healthy(platform: &str, session: &str) -> Readiness {
+        Readiness {
+            platform: platform.into(),
+            session: session.into(),
+            de: "kde".into(),
+            input_group_configured: true,
+            input_group_active: true,
+            uinput_writable: true,
+            has_ydotool: true,
+            has_wl_clipboard: true,
+            ydotoold_running: true,
+            package_manager: "pacman".into(),
+            daemon_ok: Some(true),
+            daemon_error_code: None,
+            daemon_error_message: None,
+            daemon_output_backend: Some("wayland-ydotool".into()),
+            mic_issue: false,
+            mic_issue_device: None,
+            problems: Vec::new(),
+        }
+    }
+
+    fn mic_card(r: &Readiness) -> Option<Problem> {
+        derive_problems(r).into_iter().find(|p| p.code == "mic")
+    }
+
+    #[test]
+    fn no_mic_card_when_the_mic_is_fine() {
+        assert!(mic_card(&healthy("linux", "wayland")).is_none());
+    }
+
+    #[test]
+    fn silent_mic_card_names_the_device_it_recorded() {
+        let mut r = healthy("linux", "wayland");
+        r.mic_issue = true;
+        r.mic_issue_device = Some("Capture Card Analog Stereo".into());
+        let card = mic_card(&r).expect("mic card");
+        assert!(card.detail.contains("Capture Card Analog Stereo"), "{}", card.detail);
+    }
+
+    #[test]
+    fn silent_mic_card_without_a_device_name() {
+        let mut r = healthy("linux", "wayland");
+        r.mic_issue = true;
+        let card = mic_card(&r).expect("mic card");
+        assert!(!card.detail.is_empty());
+    }
+
+    #[test]
+    fn silent_mic_card_shows_off_linux_wayland_too() {
+        for (platform, session) in [("windows", "windows"), ("linux", "x11")] {
+            let mut r = healthy(platform, session);
+            r.mic_issue = true;
+            assert!(mic_card(&r).is_some(), "{platform}/{session}");
+        }
+    }
 }

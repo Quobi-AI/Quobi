@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import io
+import json
+import subprocess
+import sys
 import threading
 import time
 import wave
@@ -11,6 +14,57 @@ import numpy as np
 import sounddevice as sd
 
 from .log import log
+
+# PortAudio names that only say "the system default", not which device it is.
+_GENERIC_DEVICE_NAMES = {"default", "pipewire", "pulse", "sysdefault"}
+
+
+def describe_source(name: str, sources: Iterable[dict]) -> str:
+    """Human-readable label for a PipeWire/Pulse source node.
+
+    `sources` is the parsed output of `pactl -f json list sources`. Falls back
+    to the node name itself when the node isn't listed or has no description.
+    """
+    for s in sources:
+        if s.get("name") == name:
+            desc = (s.get("description") or "").strip()
+            if desc:
+                return desc
+            break
+    return name
+
+
+def default_input_name() -> str | None:
+    """Name of the input device a recording actually listens to, for messages
+    to the user. None when it can't be determined.
+
+    On Linux the Recorder opens PortAudio's "default" device, which is whatever
+    PipeWire/Pulse has as its default source, so ask the sound server which one
+    that is. Elsewhere PortAudio's default input already carries a real name.
+    """
+    if sys.platform.startswith("linux"):
+        try:
+            name = subprocess.run(
+                ["pactl", "get-default-source"],
+                capture_output=True, text=True, timeout=2,
+            ).stdout.strip()
+            if name:
+                try:
+                    out = subprocess.run(
+                        ["pactl", "-f", "json", "list", "sources"],
+                        capture_output=True, text=True, timeout=2,
+                    ).stdout
+                    sources = json.loads(out)
+                except (OSError, subprocess.SubprocessError, ValueError):
+                    sources = []  # old pactl without -f json: show the node name
+                return describe_source(name, sources)
+        except (OSError, subprocess.SubprocessError):
+            pass  # no pactl: fall through to PortAudio
+    try:
+        name = sd.query_devices(kind="input")["name"]
+    except Exception:  # noqa: BLE001
+        return None
+    return None if name.lower() in _GENERIC_DEVICE_NAMES else name
 
 
 class Recorder:
