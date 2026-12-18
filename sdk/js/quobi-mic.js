@@ -11,7 +11,7 @@
 const TARGET_RATE = 16000;
 
 /** An error from Quobi or from getting to it. `code` is one of the API's
- *  error codes, or "unreachable" / "mic_denied" / "http_<status>". */
+ *  error codes, or "unreachable" / "mic_denied" / "audio_setup" / "http_<status>". */
 export class QuobiError extends Error {
   constructor(code, message, status = 0) {
     super(message);
@@ -117,7 +117,7 @@ registerProcessor("quobi-capture", QuobiCapture);
 `;
 
 /** Record from the browser's microphone and get Quobi-cleaned text back.
- *  States: "idle" | "recording" | "processing" | "error". */
+ *  States: "idle" | "starting" | "recording" | "processing" | "error". */
 export class QuobiMic {
   constructor({ baseUrl, token, client = "web", style, onState, onLevel } = {}) {
     this.api = new QuobiClient({ baseUrl, token, client, style });
@@ -129,6 +129,8 @@ export class QuobiMic {
     this._stream = null;
     this._node = null;
     this._lastLevel = 0;
+    this._starting = null;
+    this._cancelled = false;
   }
 
   _set(state) {
@@ -147,9 +149,19 @@ export class QuobiMic {
     }
   }
 
-  async start() {
-    if (this.state === "recording" || this.state === "processing") return;
+  /** Ask for the microphone and start recording. Calling it again while it
+   *  is starting or recording does nothing (the microphone opens once). */
+  start() {
+    if (this._starting) return this._starting;
+    if (this.state === "recording" || this.state === "processing") return Promise.resolve();
+    this._cancelled = false;
+    this._starting = this._start().finally(() => { this._starting = null; });
+    return this._starting;
+  }
+
+  async _start() {
     this._chunks = [];
+    this._set("starting");
     try {
       this._stream = await navigator.mediaDevices.getUserMedia({
         audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
@@ -162,26 +174,43 @@ export class QuobiMic {
       }
       throw new QuobiError("mic_denied", `Couldn't open the microphone: ${e && e.message ? e.message : e}`);
     }
-    const Ctx = window.AudioContext || window.webkitAudioContext;
-    this._ctx = new Ctx();
-    const source = this._ctx.createMediaStreamSource(this._stream);
-    if (this._ctx.audioWorklet) {
-      const url = URL.createObjectURL(new Blob([WORKLET], { type: "application/javascript" }));
-      try {
-        await this._ctx.audioWorklet.addModule(url);
-      } finally {
-        URL.revokeObjectURL(url);
+    if (this._cancelled) { this._release(); this._set("idle"); return; }
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      this._ctx = new Ctx();
+      // Created after an await, so some browsers start it suspended (silence).
+      if (this._ctx.state === "suspended") await this._ctx.resume();
+      const source = this._ctx.createMediaStreamSource(this._stream);
+      this._node = await this._workletNode();
+      if (!this._node) {
+        // No AudioWorklet, or the page's CSP blocks blob: scripts.
+        this._node = this._ctx.createScriptProcessor(4096, 1, 1);
+        this._node.onaudioprocess = (ev) => this._push(new Float32Array(ev.inputBuffer.getChannelData(0)));
+        this._node.connect(this._ctx.destination);
       }
-      this._node = new AudioWorkletNode(this._ctx, "quobi-capture");
-      this._node.port.onmessage = (ev) => this._push(ev.data);
       source.connect(this._node);
-    } else {
-      this._node = this._ctx.createScriptProcessor(4096, 1, 1);
-      this._node.onaudioprocess = (ev) => this._push(new Float32Array(ev.inputBuffer.getChannelData(0)));
-      source.connect(this._node);
-      this._node.connect(this._ctx.destination);
+    } catch (e) {
+      this._release();
+      this._set("error");
+      throw new QuobiError("audio_setup", `Couldn't start recording: ${e && e.message ? e.message : e}`);
     }
+    if (this._cancelled) { this._release(); this._set("idle"); return; }
     this._set("recording");
+  }
+
+  async _workletNode() {
+    if (!this._ctx.audioWorklet || typeof AudioWorkletNode === "undefined") return null;
+    const url = URL.createObjectURL(new Blob([WORKLET], { type: "application/javascript" }));
+    try {
+      await this._ctx.audioWorklet.addModule(url);
+      const node = new AudioWorkletNode(this._ctx, "quobi-capture");
+      node.port.onmessage = (ev) => this._push(ev.data);
+      return node;
+    } catch {
+      return null;
+    } finally {
+      URL.revokeObjectURL(url);
+    }
   }
 
   _release() {
@@ -196,6 +225,9 @@ export class QuobiMic {
   /** Stop recording, send the clip, resolve with the cleaned text ("" if no
    *  speech was heard). */
   async stop() {
+    if (this._starting) {
+      try { await this._starting; } catch { return ""; }
+    }
     if (this.state !== "recording") return "";
     const rate = this._release();
     const total = this._chunks.reduce((n, c) => n + c.length, 0);
@@ -216,6 +248,7 @@ export class QuobiMic {
 
   /** Stop recording and throw the clip away. */
   cancel() {
+    if (this._starting) { this._cancelled = true; return; }
     if (this.state !== "recording") return;
     this._release();
     this._chunks = [];
