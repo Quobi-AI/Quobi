@@ -48,6 +48,10 @@ def branded_exec_path(binary: str, brand: str) -> str:
         return binary
 
 
+# Concurrent cleanups llama-server serves (hotkey + API).
+PARALLEL_SLOTS = 2
+
+
 class LocalLLMError(Exception):
     pass
 
@@ -130,6 +134,30 @@ class LocalLLMServer:
         # rather than use the chat/jinja path, which re-enables reasoning.
         return f"http://127.0.0.1:{self._port}/completion"
 
+    def build_cmd(self, exe: str | None = None) -> list[str]:
+        """llama-server argv. `exe` is the path to exec (start() passes the
+        branded symlink); defaults to the configured binary."""
+        # NB: NO --jinja. We POST pre-rendered ChatML to /completion (thinking
+        # pre-closed). llama.cpp's jinja/chat path re-enables reasoning for
+        # qwen3_5, which would leak chain-of-thought into the user's text.
+        cmd = [
+            exe or self._bin, "-m", self._model,
+            "--host", "127.0.0.1", "--port", str(self._port),
+            # local_ctx is per slot; llama-server splits -c across slots.
+            "-c", str(self._ctx * PARALLEL_SLOTS), "-ngl", str(self._ngl),
+            # Two slots, not llama-server's four-slot default: one hotkey
+            # cleanup and one API cleanup can generate at once (a third waits
+            # inside llama-server, never refused). Its default 8 GiB prompt
+            # cache and 32 recurrent-state checkpoints per slot otherwise
+            # accumulate RAM as different dictations arrive. Keep one
+            # checkpoint for prefix reuse, without a history cache.
+            "--parallel", str(PARALLEL_SLOTS),
+            "--cache-ram", "0", "--ctx-checkpoints", "1",
+        ]
+        if self._threads > 0:
+            cmd += ["--threads", str(self._threads)]
+        return cmd
+
     def start(self) -> None:
         if not Path(self._model).is_file():
             raise LocalLLMError(
@@ -144,21 +172,7 @@ class LocalLLMServer:
                 "(>= b9180 for qwen3.5) or set [cleanup].local_bin."
             )
 
-        # NB: NO --jinja. We POST pre-rendered ChatML to /completion (thinking
-        # pre-closed). llama.cpp's jinja/chat path re-enables reasoning for
-        # qwen3_5, which would leak chain-of-thought into the user's text.
-        cmd = [
-            branded_exec_path(self._bin, "quobi-cleanup"), "-m", self._model,
-            "--host", "127.0.0.1", "--port", str(self._port),
-            "-c", str(self._ctx), "-ngl", str(self._ngl),
-            # Dictation needs one slot, not llama-server's four-slot default.
-            # Its default 8 GiB prompt cache and 32 recurrent-state checkpoints
-            # per slot otherwise accumulate RAM as different dictations arrive.
-            # Keep one checkpoint for prefix reuse, without a history cache.
-            "--parallel", "1", "--cache-ram", "0", "--ctx-checkpoints", "1",
-        ]
-        if self._threads > 0:
-            cmd += ["--threads", str(self._threads)]
+        cmd = self.build_cmd(branded_exec_path(self._bin, "quobi-cleanup"))
 
         self._log_path.parent.mkdir(parents=True, exist_ok=True)
         logf = self._log_path.open("w")
