@@ -38,6 +38,8 @@ Speech-to-text runs NVIDIA Parakeet in-process through ONNX Runtime on the CPU. 
 
 Everything is local. There is no account, no telemetry, and no network call in the dictation path. If you want to confirm that, the code is right here.
 
+**Use Quobi from your own apps (Linux).** Turn on Settings → Developer API and other apps on your network can send Quobi audio or text and get cleaned text back, for example a mic button in a web console. See the [integration guide](docs/INTEGRATION.md) and the drop-in browser module [`sdk/js/quobi-mic.js`](sdk/js/quobi-mic.js).
+
 ## Install
 
 Grab the latest build for your OS from the [Releases](../../releases) page:
