@@ -21,8 +21,13 @@ MAX_BODY = 64 * 1024 * 1024
 # Connections served at once; more are closed straight away, so slow or idle
 # clients can't exhaust the daemon's threads.
 MAX_CONNECTIONS = 32
-# Time a client gets for the TLS handshake, headers and body together. Lifted
-# once the body has arrived, so a long dictation still has time to process.
+# ... and per client address, so one machine can't take every slot.
+MAX_CONNECTIONS_PER_IP = 8
+# Time to finish the TLS handshake and send headers with a valid token.
+PRE_AUTH_DEADLINE_SEC = 10.0
+# Time an authorized client gets to send its body. Lifted once the body has
+# arrived (and the connection then closes after the response), so a long
+# dictation still has time to process.
 CONNECTION_DEADLINE_SEC = 120.0
 _CLIENT_MAX = 64
 
@@ -65,11 +70,19 @@ class _Server(ThreadingHTTPServer):
         self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
         self._count_lock = threading.Lock()
         self.active_connections = 0
+        self._per_ip: dict[str, int] = {}
         super().__init__(addr, handler)
 
     def process_request(self, request, client_address) -> None:
-        if not self._slots.acquire(blocking=False):
-            log().debug("api: connection limit reached; dropping %s", client_address[0])
+        ip = client_address[0]
+        with self._count_lock:
+            over_ip = self._per_ip.get(ip, 0) >= MAX_CONNECTIONS_PER_IP
+            if not over_ip:
+                self._per_ip[ip] = self._per_ip.get(ip, 0) + 1
+        if over_ip or not self._slots.acquire(blocking=False):
+            if not over_ip:
+                self._release_ip(ip)
+            log().debug("api: connection limit reached; dropping %s", ip)
             self.shutdown_request(request)
             return
         with self._count_lock:
@@ -77,16 +90,25 @@ class _Server(ThreadingHTTPServer):
         try:
             super().process_request(request, client_address)
         except BaseException:
-            self._release()
+            self._release(ip)
             raise
 
     def process_request_thread(self, request, client_address) -> None:
         try:
             super().process_request_thread(request, client_address)
         finally:
-            self._release()
+            self._release(client_address[0])
 
-    def _release(self) -> None:
+    def _release_ip(self, ip: str) -> None:
+        with self._count_lock:
+            n = self._per_ip.get(ip, 0) - 1
+            if n > 0:
+                self._per_ip[ip] = n
+            else:
+                self._per_ip.pop(ip, None)
+
+    def _release(self, ip: str) -> None:
+        self._release_ip(ip)
         with self._count_lock:
             self.active_connections -= 1
         self._slots.release()
@@ -107,7 +129,15 @@ class _Handler(BaseHTTPRequestHandler):
     # half-sent request) only ties up its own thread, and not forever.
     timeout = 30
     deadline = CONNECTION_DEADLINE_SEC
+    pre_auth_deadline = PRE_AUTH_DEADLINE_SEC
     _timer: threading.Timer | None = None
+
+    def _arm(self, seconds: float) -> None:
+        self._lift_deadline()
+        self._timer = threading.Timer(seconds, self._expire)
+        self._timer.daemon = True
+        self._timer.name = "api-deadline"
+        self._timer.start()
 
     def _expire(self) -> None:
         # Unblocks any pending read; the handler then fails and the thread ends.
@@ -129,10 +159,7 @@ class _Handler(BaseHTTPRequestHandler):
             pass
 
     def setup(self) -> None:
-        self._timer = threading.Timer(self.deadline, self._expire)
-        self._timer.daemon = True
-        self._timer.name = "api-deadline"
-        self._timer.start()
+        self._arm(self.pre_auth_deadline)
         self.request.settimeout(self.timeout)
         if isinstance(self.request, ssl.SSLSocket):
             # Handshake here, in this connection's thread, not in the accept loop.
@@ -171,6 +198,7 @@ class _Handler(BaseHTTPRequestHandler):
         if (scheme.lower() != "bearer" or not expected
                 or not hmac.compare_digest(given.strip().encode(), expected.encode())):
             raise _HttpError(401, "unauthorized", "Missing or wrong access token.")
+        self._arm(self.deadline)
 
     def _body(self) -> bytes:
         length = self.headers.get("Content-Length")
@@ -188,6 +216,8 @@ class _Handler(BaseHTTPRequestHandler):
         if len(body) < n:
             raise _HttpError(400, "bad_request", "The request body was cut short.")
         self._lift_deadline()
+        # Nothing guards this connection any more: serve this request, then close.
+        self.close_connection = True
         return body
 
     def _client(self) -> str:

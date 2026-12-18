@@ -223,6 +223,7 @@ class SlowClientTest(_ServerTest):
     def test_trickling_client_is_cut_off_at_the_deadline(self) -> None:
         import socket
         A._Handler.deadline = 0.6
+        A._Handler.pre_auth_deadline = 0.6
         try:
             s = socket.create_connection(("127.0.0.1", self.server.port))
             s.settimeout(5)
@@ -245,6 +246,7 @@ class SlowClientTest(_ServerTest):
             self.assertLess(time.monotonic() - t0, 3.0)
         finally:
             A._Handler.deadline = A.CONNECTION_DEADLINE_SEC
+            A._Handler.pre_auth_deadline = A.PRE_AUTH_DEADLINE_SEC
 
     def test_connection_cap_bounds_threads(self) -> None:
         import socket
@@ -257,6 +259,57 @@ class SlowClientTest(_ServerTest):
                            and not isinstance(t, threading.Timer)]
             self.assertLessEqual(self.server.active_connections, A.MAX_CONNECTIONS)
             self.assertLessEqual(len(api_threads), A.MAX_CONNECTIONS + 2)
+        finally:
+            for s in idle:
+                s.close()
+
+
+    def test_connection_closed_after_a_request_with_a_body(self) -> None:
+        """No keep-alive after the deadline was lifted for a body: the next
+        request on that socket would otherwise have no deadline at all."""
+        import socket
+        s = socket.create_connection(("127.0.0.1", self.server.port))
+        s.settimeout(3)
+        s.sendall(b"POST /v1/dictate HTTP/1.1\r\nHost: x\r\n"
+                  b"Authorization: Bearer " + TOKEN.encode() + b"\r\n"
+                  b"Content-Type: audio/wav\r\nContent-Length: 1\r\n\r\nx")
+        data = b""
+        try:
+            while True:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+        finally:
+            s.close()
+        self.assertTrue(data.startswith(b"HTTP/1.1 200"), data[:40])
+
+    def test_pre_auth_deadline_is_short(self) -> None:
+        import socket
+        old = A._Handler.pre_auth_deadline
+        A._Handler.pre_auth_deadline = 0.5
+        try:
+            s = socket.create_connection(("127.0.0.1", self.server.port))
+            s.settimeout(5)
+            s.sendall(b"POST /v1/dictate HTTP/1.1\r\n")  # headers never finish
+            t0 = time.monotonic()
+            try:
+                closed = s.recv(1) == b""
+            except OSError:
+                closed = True
+            s.close()
+            self.assertTrue(closed)
+            self.assertLess(time.monotonic() - t0, 2.0)
+        finally:
+            A._Handler.pre_auth_deadline = old
+
+    def test_per_ip_connection_cap(self) -> None:
+        import socket
+        idle = [socket.create_connection(("127.0.0.1", self.server.port))
+                for _ in range(A.MAX_CONNECTIONS_PER_IP + 4)]
+        try:
+            time.sleep(0.3)
+            self.assertLessEqual(self.server.active_connections, A.MAX_CONNECTIONS_PER_IP)
         finally:
             for s in idle:
                 s.close()
