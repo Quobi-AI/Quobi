@@ -188,6 +188,7 @@ test: $(VENV)/.deps
 	$(VENV_PY) tests/test_engine.py
 	$(VENV_PY) tests/test_local_llm_cmd.py
 	$(VENV_PY) tests/test_api_server.py
+	$(VENV_PY) tests/test_api_setup.py
 
 # Run the cleanup-model regression battery through all three styles.
 # Hits Groq directly (needs GROQ_API_KEY in ~/.config/voice-type/.env).
