@@ -9,11 +9,12 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from .audio import Recorder, default_input_name
 from .audiostore import AudioStore, combine_wavs, new_dictation_id
 from .config import Config
-from .format import FormatError, Formatter
+from .format import Formatter
 from .history import History
 from .indicator import Indicator, State
 from .log import log
 from .output import OutputBackend
+from .postprocess import apply_corrections, parse_corrections, postprocess  # noqa: F401  (re-exported)
 from .readiness import clear_mic_issue, write_mic_issue
 from .transcribe import TranscriptionError
 
@@ -23,7 +24,6 @@ from .transcribe import TranscriptionError
 # is left to the LLM to interpret as ordinary speech.
 from ._shared import scratch_phrases as _shared_scratch_phrases
 from ._shared import whisper_hallucinations as _shared_hallucinations
-from .symbols import normalize_symbols
 
 # Source of truth: shared/scratch-phrases.json and shared/hallucinations.json
 SCRATCH_PHRASES = _shared_scratch_phrases()
@@ -38,38 +38,6 @@ def _is_whisper_hallucination(text: str) -> bool:
         return True
     stripped = norm.rstrip(".!?,").strip()
     return bool(stripped) and stripped in _WHISPER_HALLUCINATIONS
-
-
-def parse_corrections(text: str) -> list[tuple[str, list[str]]]:
-    """Parse the corrections config into (target, [variants]) rules.
-
-    Format: one rule per line, "Target: variant1, variant2, ...".
-    e.g.  "Rabih: Robbie, Robby, Rabia, Rabiah"
-    """
-    rules: list[tuple[str, list[str]]] = []
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or ":" not in line:
-            continue
-        target, rest = line.split(":", 1)
-        target = target.strip()
-        variants = [v.strip() for v in rest.split(",") if v.strip()]
-        if target and variants:
-            rules.append((target, variants))
-    return rules
-
-
-def apply_corrections(text: str, rules: list[tuple[str, list[str]]]) -> str:
-    """Replace each variant (case-insensitive, whole-word, multi-word aware)
-    with its target spelling. Deterministic — this is what reliably fixes
-    mis-heard names like Robbie/Rabia -> Rabih."""
-    for target, variants in rules:
-        # longest first so multi-word variants win over their sub-words
-        for v in sorted(variants, key=len, reverse=True):
-            parts = [re.escape(w) for w in v.split()]
-            pattern = r"\b" + r"\s+".join(parts) + r"\b"
-            text = re.sub(pattern, target, text, flags=re.IGNORECASE)
-    return text
 
 
 def _is_mid_sentence(context: str | None) -> bool:
@@ -168,6 +136,16 @@ class Pipeline:
 
     def set_formatter(self, formatter: Formatter | None) -> None:
         self._formatter = formatter
+
+    @property
+    def formatter(self) -> Formatter | None:
+        """The cleanup formatter in use now (None while cleanup is unloaded)."""
+        return self._formatter
+
+    @property
+    def transcribe_pool(self) -> ThreadPoolExecutor:
+        """The shared speech-to-text worker pool (the API submits chunks here too)."""
+        return self._executor
 
     def on_press(self) -> None:
         if self._cfg.hotkey.mode == "toggle":
@@ -364,34 +342,10 @@ class Pipeline:
                 f"{len(errors)} chunk(s) failed — transcript may be partial",
             )
 
-        # LLM cleanup ----------------------------------------------------
-        cleaned = raw
-        formatter = self._formatter
-        if formatter is not None:
+        # Cleanup -> symbols -> corrections (shared with the API) ----------
+        if self._formatter is not None:
             self._indicator.set_state(State.FORMATTING)
-            t1 = time.monotonic()
-            try:
-                polished = formatter.clean(raw)
-                cleaned = polished or raw
-            except FormatError as e:
-                log().warning("cleanup failed (%s); typing raw transcript", e)
-                cleaned = raw
-            log().info("cleanup %.2fs -> %dch", time.monotonic() - t1, len(cleaned))
-
-        # Deterministic spoken-symbol normalization — fill in @ / . / newlines
-        # that the cleanup model may have left literal (model-independent).
-        normalized = normalize_symbols(cleaned)
-        if normalized != cleaned:
-            log().debug("symbols normalized")
-            cleaned = normalized
-
-        # Deterministic corrections — fix mis-heard names/terms (Robbie -> Rabih)
-        # regardless of what Whisper heard or the cleanup model preserved.
-        if self._corrections:
-            corrected = apply_corrections(cleaned, self._corrections)
-            if corrected != cleaned:
-                log().debug("corrections applied")
-                cleaned = corrected
+        cleaned, _ = postprocess(raw, self._formatter, self._corrections)
 
         if not cleaned.strip():
             self._indicator.set_state(State.IDLE)
