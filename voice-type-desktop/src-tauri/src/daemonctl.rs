@@ -179,24 +179,39 @@ pub fn reset_keyboard(app: tauri::AppHandle) -> Result<(), String> {
 
 // ---- First-run install: stabilize binaries + autostart --------------------
 
-/// Copy `src` to `dst` if dst is missing or a different size (so a newer app
-/// bundle refreshes it). std::fs::copy preserves the source's +x bit on Unix.
-fn copy_file_if_changed(src: &std::path::Path, dst: &std::path::Path) {
-    if !src.exists() {
-        return;
-    }
-    let differs = match (std::fs::metadata(src), std::fs::metadata(dst)) {
-        (Ok(s), Ok(d)) => s.len() != d.len(),
-        (Ok(_), Err(_)) => true, // dst missing
-        _ => false,
-    };
-    if !differs {
-        return;
+/// Copy `src` to `dst` if dst is missing or different (so a newer app bundle
+/// refreshes it). Returns whether dst was replaced. The copy goes to a temp file
+/// that is renamed into place: Linux refuses to write into a running program
+/// ("Text file busy"), and the daemon usually is running when the app updates.
+/// std::fs::copy preserves the source's +x bit on Unix.
+fn copy_file_if_changed(src: &std::path::Path, dst: &std::path::Path) -> bool {
+    if !src.exists() || same_contents(src, dst) {
+        return false;
     }
     if let Some(p) = dst.parent() {
         let _ = std::fs::create_dir_all(p);
     }
-    let _ = std::fs::copy(src, dst);
+    let mut tmp = dst.as_os_str().to_owned();
+    tmp.push(".new");
+    let tmp = std::path::PathBuf::from(tmp);
+    match std::fs::copy(src, &tmp).and_then(|_| std::fs::rename(&tmp, dst)) {
+        Ok(()) => true,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            eprintln!("could not update {}: {e}", dst.display());
+            false
+        }
+    }
+}
+
+/// Sizes first: they settle almost every case without reading the files.
+fn same_contents(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(x), Ok(y)) if x.len() == y.len() => {
+            matches!((std::fs::read(a), std::fs::read(b)), (Ok(x), Ok(y)) if x == y)
+        }
+        _ => false,
+    }
 }
 
 /// Copy every file from the bundled llama dir into the stable dir, once (the
@@ -286,25 +301,42 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Install or update the bundled files when the app opens. If that replaced the
+/// daemon while the old one was running, restart it so the update takes effect.
+pub fn ensure_install(app: &tauri::AppHandle) {
+    if install_files(app) && is_running() {
+        kill();
+        for _ in 0..50 {
+            if !is_running() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if let Err(e) = spawn(app) {
+            eprintln!("could not restart the updated daemon: {e}");
+        }
+    }
+}
+
 /// First-run install. The app bundle is read-only and, for an AppImage, mounted
 /// at a per-launch `/tmp/.mount_Quobi-XXXX` path that changes every boot — so we
 /// copy the daemon + llama-server out to STABLE user dirs, seed the config to
 /// point at those. Autostart is NOT enabled here; it stays off until the user
 /// turns on "Start dictation on login" in Settings. Idempotent: the copies are
-/// skipped once present.
-pub fn ensure_install(app: &tauri::AppHandle) {
+/// skipped once present. Returns whether the daemon binary was replaced.
+fn install_files(app: &tauri::AppHandle) -> bool {
     use tauri::Manager;
     // Serialize: the setup-hook thread and a Start click can both call this on
     // first launch; without the lock their file copies could interleave.
     static INSTALL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(res) = app.path().resource_dir() else { return };
+    let Ok(res) = app.path().resource_dir() else { return false };
     #[cfg(windows)]
     let (dname, lname) = ("voice-type.exe", "llama-server.exe");
     #[cfg(not(windows))]
     let (dname, lname) = ("voice-type", "llama-server");
 
-    copy_file_if_changed(&res.join("daemon").join(dname), &crate::paths::daemon_bin());
+    let updated = copy_file_if_changed(&res.join("daemon").join(dname), &crate::paths::daemon_bin());
     copy_llama_if_missing(&res.join("llama"), &crate::paths::bundled_llama_dir());
     seed_offline_config(&crate::paths::bundled_llama_dir().join(lname));
     // The privileged setup helper (Linux only) — copied to a stable path so the
@@ -322,6 +354,7 @@ pub fn ensure_install(app: &tauri::AppHandle) {
         }
         let _ = std::fs::write(&marker, "1");
     }
+    updated
 }
 
 /// Start the daemon. Ensures the stable install first (copies + seed + first-run
@@ -329,7 +362,7 @@ pub fn ensure_install(app: &tauri::AppHandle) {
 /// binary, then the in-bundle copy.
 #[cfg(not(windows))]
 pub fn spawn(app: &tauri::AppHandle) -> Result<(), String> {
-    ensure_install(app);
+    install_files(app);
     // The user manager can retain DISPLAY from an old login or an SSH session.
     // Its service inherits that environment instead of Quobi's, so dictation
     // works but the tray and recording overlay silently fail to open. Import
@@ -414,7 +447,7 @@ fn seed_offline_config(llama_bin: &std::path::Path) {
 #[cfg(windows)]
 pub fn spawn(app: &tauri::AppHandle) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
-    ensure_install(app);
+    install_files(app);
     // Don't start a second daemon if one is already up (the Startup-folder entry
     // also launches it on login). A double-start gives two daemons and two
     // llama-servers fighting over the same port.
@@ -473,6 +506,32 @@ fn seed_offline_config(llama_bin: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn update_replaces_a_running_program() {
+        let dir = std::env::temp_dir().join(format!("quobi-update-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, dst) = (dir.join("new"), dir.join("installed"));
+        std::fs::copy("/bin/sleep", &dst).unwrap();
+        std::fs::write(&src, "new version").unwrap();
+        let mut old = Command::new(&dst).arg("30").spawn().unwrap();
+
+        let replaced = copy_file_if_changed(&src, &dst);
+        let again = copy_file_if_changed(&src, &dst);
+        let _ = old.kill();
+        let _ = old.wait();
+        let now = std::fs::read(&dst).unwrap();
+        // Same size, different contents: still an update.
+        std::fs::write(&src, "NEW VERSION").unwrap();
+        let same_size = copy_file_if_changed(&src, &dst);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(replaced);
+        assert_eq!(now, b"new version");
+        assert!(!again, "unchanged files are left alone");
+        assert!(same_size);
+    }
 
     #[test]
     fn oldest_start_picks_the_longest_running_process() {
