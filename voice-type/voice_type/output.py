@@ -358,10 +358,7 @@ class WaylandBackend(OutputBackend):
 _KEY_BACKSPACE = 14
 _KEY_LEFTCTRL = 29
 _KEY_LEFTSHIFT = 42
-_KEY_C = 46
 _KEY_V = 47
-_KEY_LEFT = 105
-_KEY_RIGHT = 106
 
 
 # Qt-based terminal apps expose `isActiveWindow` on their per-process DBus
@@ -536,75 +533,6 @@ class WaylandYdotoolBackend(OutputBackend):
 
     def set_clipboard(self, text: str) -> None:
         subprocess.run(["wl-copy"], input=text.encode("utf-8"), check=True)
-
-    def peek_context(self, n_chars: int = 4) -> str | None:
-        """Read up to n_chars characters before the cursor for context-aware
-        decisions (e.g. capitalize-after-period). Uses Shift+Left selection
-        + copy, then deselects. Pollutes the clipboard briefly but restores
-        it before returning.
-
-        Returns:
-          - the peeked text (possibly empty if cursor is at start of input)
-          - None if the peek mechanism failed (caller should treat as
-            "couldn't determine" and not change behavior)
-        """
-        if n_chars <= 0:
-            return ""
-        # Save user's clipboard so the peek's Ctrl+C doesn't trash it.
-        saved = WaylandBackend._read_clipboard()
-        try:
-            # Clear so we can tell empty-from-cursor-at-start apart from
-            # leftover content. wl-copy --clear is reliable on KDE/wlroots.
-            subprocess.run(["wl-copy", "--clear"], check=False)
-            # Select n chars to the left.
-            select_keys = [
-                f"{_KEY_LEFTSHIFT}:1",
-            ]
-            for _ in range(n_chars):
-                select_keys += [f"{_KEY_LEFT}:1", f"{_KEY_LEFT}:0"]
-            select_keys += [f"{_KEY_LEFTSHIFT}:0"]
-            _run_checked(["ydotool", "key", *select_keys], env=self._env)
-
-            # Copy. In terminals Ctrl+Shift+C is "copy"; elsewhere Ctrl+C.
-            use_shift = self._force_terminal or (
-                self._terminal_aware and _wayland_terminal_active_via_dbus()
-            )
-            if use_shift:
-                copy_keys = [
-                    f"{_KEY_LEFTCTRL}:1", f"{_KEY_LEFTSHIFT}:1",
-                    f"{_KEY_C}:1", f"{_KEY_C}:0",
-                    f"{_KEY_LEFTSHIFT}:0", f"{_KEY_LEFTCTRL}:0",
-                ]
-            else:
-                copy_keys = [
-                    f"{_KEY_LEFTCTRL}:1",
-                    f"{_KEY_C}:1", f"{_KEY_C}:0",
-                    f"{_KEY_LEFTCTRL}:0",
-                ]
-            _run_checked(["ydotool", "key", *copy_keys], env=self._env)
-
-            # Give the compositor + app a moment to put the selection in
-            # the clipboard before we read it.
-            time.sleep(0.08)
-            peeked_bytes = WaylandBackend._read_clipboard()
-            peeked = peeked_bytes.decode("utf-8", errors="replace")
-
-            # Deselect: send Right n times. After Shift+Left selection, a
-            # plain Right collapses the selection to its end (= original
-            # cursor position) and then moves one char forward; we then
-            # send Left to come back. Simpler: send Right once to collapse
-            # to original position.
-            _run_checked(
-                ["ydotool", "key", f"{_KEY_RIGHT}:1", f"{_KEY_RIGHT}:0"],
-                env=self._env,
-            )
-            return peeked
-        except (subprocess.CalledProcessError, OSError) as e:
-            log().debug("peek_context failed: %s", e)
-            return None
-        finally:
-            # Always restore the user's clipboard.
-            WaylandBackend._write_clipboard(saved)
 
     def release_key(self, evdev_keycode: int) -> None:
         """Inject a synthetic key-release event for the compositor's benefit.

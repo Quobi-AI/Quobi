@@ -1,4 +1,4 @@
-"""Mic capture with rolling chunk emission for parallel transcription."""
+"""Mic capture that emits chunks while recording, so transcription keeps up."""
 from __future__ import annotations
 
 import io
@@ -13,6 +13,7 @@ from typing import Callable, Iterable
 import numpy as np
 import sounddevice as sd
 
+from .chunking import cut_threshold, quiet_cut
 from .log import log
 
 # PortAudio names that only say "the system default", not which device it is.
@@ -70,8 +71,9 @@ def default_input_name() -> str | None:
 class Recorder:
     """Hold-to-talk audio capture.
 
-    Emits ~chunk_sec WAV blobs via on_chunk during recording so transcription
-    can run in parallel. The final tail (< chunk_sec) is emitted on stop().
+    Emits WAV blobs via on_chunk during recording so transcription can start
+    before the user stops. Each is cut at a pause, chunk_sec to 2 * chunk_sec
+    long (see chunking.py). The rest is emitted on stop().
     Also tracks a running mean amplitude so the pipeline can detect a muted
     mic, and (optionally) streams normalized mic level to on_level for the
     floating overlay's level bar.
@@ -87,7 +89,8 @@ class Recorder:
     ) -> None:
         self._sample_rate = sample_rate
         self._channels = channels
-        self._chunk_frames = max(1, int(sample_rate * chunk_sec))
+        self._chunk_sec = chunk_sec
+        self._cut_frames = cut_threshold(sample_rate, chunk_sec)
         self._on_chunk = on_chunk
         self._on_level = on_level
         self._stream: sd.InputStream | None = None
@@ -183,11 +186,13 @@ class Recorder:
                 return
             self._buf.append(indata.copy())
             self._buf_frames += indata.shape[0]
-            if self._buf_frames < self._chunk_frames:
+            if self._buf_frames <= self._cut_frames:
                 return
-            chunk = self._buf
-            self._buf = []
-            self._buf_frames = 0
+            audio = np.concatenate(self._buf, axis=0)
+            cut = quiet_cut(audio.mean(axis=1), self._sample_rate, self._chunk_sec)
+            chunk = [audio[:cut]]
+            self._buf = [audio[cut:]]
+            self._buf_frames = len(audio) - cut
             seq = self._chunk_seq
             self._chunk_seq += 1
         self._emit(seq, chunk)

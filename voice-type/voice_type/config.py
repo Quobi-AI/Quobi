@@ -111,12 +111,6 @@ terminal_paste_aware = true
 # the workstation's voice-type can't see what's inside the FreeRDP window, so
 # flip this on while remoting in to a terminal-heavy workflow.
 force_terminal_paste = false
-# Context-aware capitalization. Before pasting, briefly select-and-copy the
-# 4 chars before the cursor, decide whether you're at a sentence start
-# (after . ! ? or a newline) or mid-sentence, and lowercase the first letter
-# of the cleaned text in the mid-sentence case. Pollutes the clipboard for
-# ~100ms and adds ~150ms of latency. Disable if it misbehaves in some app.
-smart_capitalize = true
 
 [indicator]
 # "tray"  — system tray icon with state-colored dot
@@ -138,8 +132,7 @@ enabled = true
 max_entries = 1000
 
 [voice_commands]
-# Detect phrases like "scratch that" / "undo that" at the start of an
-# utterance and erase the previous paste instead of typing.
+# Say just "scratch that" within 30 seconds of a dictation to erase it.
 scratch_enabled = true
 
 [log]
@@ -176,7 +169,7 @@ class AudioConfig:
     sample_rate: int = 16000
     channels: int = 1
     min_recording_sec: float = 0.3
-    chunk_sec: float = 6.0
+    chunk_sec: float = 6.0  # shortest piece; cuts land at a pause, up to twice this
 
 
 @dataclass
@@ -231,7 +224,6 @@ class OutputConfig:
     clipboard_restore_delay_sec: float = 1.0
     terminal_paste_aware: bool = True
     force_terminal_paste: bool = False
-    smart_capitalize: bool = False  # disabled by default — keystroke peek is too disruptive in arbitrary apps
 
 
 @dataclass

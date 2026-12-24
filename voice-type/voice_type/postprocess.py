@@ -10,6 +10,20 @@ from .log import log
 from .symbols import normalize_symbols
 
 
+# A sentence that is nothing but a hesitation sound: "Mm-hmm." "Um?" "uh".
+# Parakeet often hears one in the silent sliver at the end of a recording.
+# Only sounds, never words: "Yeah." and "Okay." can be the actual answer. "Uh-uh"
+# and "Mm-mm" mean no, and all-caps ("MM.", "UM.") is an abbreviation.
+_FILLER = r"(?:[Mm]+[- ]?h+m+|[Hh]+m+(?:[- ]?h+m+)?|[Uu]+h+[- ]?h+u+h+|[Uu]+[hm]+|[Mm]m*|[Ee]rm+)"
+_FILLER_SENTENCE_RE = re.compile(rf"(?:^|(?<=[.?!])[ \t]*(?<=\s)){_FILLER}(?:[.?!]+(?=\s|$)|$)")
+
+
+def drop_filler_sentences(text: str) -> str:
+    """Remove filler-only sentences. Filler inside a sentence is left alone."""
+    out = _FILLER_SENTENCE_RE.sub("", text)
+    return out if out == text else re.sub(r"[ \t]+(?=\n|$)", "", re.sub(r"[ \t]{2,}", " ", out)).strip()
+
+
 def parse_corrections(text: str) -> list[tuple[str, list[str]]]:
     """Parse the corrections config into (target, [variants]) rules.
 
@@ -63,6 +77,8 @@ def postprocess(
         except FormatError as e:
             log().warning("cleanup failed (%s); using raw transcript", e)
         log().info("cleanup %.2fs -> %dch", time.monotonic() - t1, len(cleaned))
+
+    cleaned = drop_filler_sentences(cleaned)
 
     # Deterministic spoken-symbol normalization — fill in @ / . / newlines
     # that the cleanup model may have left literal (model-independent).

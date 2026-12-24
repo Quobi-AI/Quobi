@@ -14,7 +14,7 @@ class State(Enum):
     RECORDING = "recording"
     TRANSCRIBING = "transcribing"
     FORMATTING = "formatting"
-    ERROR = "error"
+    ERROR = "failed"
 
 
 _STATE_COLOR = {
@@ -51,7 +51,7 @@ class NotifyIndicator(Indicator):
     def notify(self, title: str, body: str, urgent: bool = False) -> None:
         if not self._available:
             return
-        args = ["notify-send", "-a", "voice-type"]
+        args = ["notify-send", "-a", "Quobi"]
         if urgent:
             args += ["-u", "critical"]
         args += [title, body]

@@ -14,15 +14,14 @@ backend chosen automatically.
 - **Transcription**: NVIDIA Parakeet, fully on-device (sherpa-onnx, CPU); your audio never leaves the machine
 - **Cleanup**: Quill, an on-device fine-tuned model (llama.cpp, Vulkan/CPU); strips "um/uh", fixes
   punctuation, repairs chunk seams, honors voice commands, multi-language
-- **Voice editing**: "scratch that", "undo that", "never mind" erase the
-  last paste and optionally replace it with the remainder of your utterance
+- **Voice editing**: say just "scratch that" to erase the last paste
 - **Output**: clipboard-paste by default (works in Electron / IME), with
   automatic Ctrl+Shift+V in terminals, and the previous clipboard contents
   restored automatically
 - **Sessions**: X11 (`xdotool` + `xclip`) **and** Wayland (`wtype` + `wl-clipboard`),
   auto-detected
-- **Streaming**: long utterances chunk-emit during recording and transcribe in
-  parallel; stop-to-text latency stays flat regardless of recording length
+- **Streaming**: long recordings are cut at pauses and transcribed while you
+  talk, so stop-to-text latency stays flat regardless of recording length
 - **UI**: cursor-anchored floating pill (recording state + live mic level)
   **plus** a system-tray status dot, plus desktop notifications on errors
 - **Mic-mute detection**: notifies if you spoke but no audio was captured
@@ -181,7 +180,7 @@ out/in). Highlights:
 | `[hotkey]`         | `key`                              | `ctrl_r`, `alt_r`, `f9`, `menu`, `pause`, `scroll_lock`, `char:\`` |
 |                    | `backend`                          | `auto` / `pynput` (X11) / `evdev` (Wayland or both)             |
 |                    | `mode`                             | `hold` (default) or `toggle`                                    |
-| `[audio]`          | `chunk_sec`                        | parallel-chunk size during long utterances (default 6s)         |
+| `[audio]`          | `chunk_sec`                        | shortest piece of a long recording; cuts land at pauses (default 6s) |
 | `[transcribe]`     | `parakeet_dir`, `language`         | on-device Parakeet STT (sherpa-onnx)                            |
 | `[cleanup]`        | `enabled`, `local_model`           | on-device Quill polish pass; off ⇒ type the raw transcript      |
 | `[output]`         | `mode`                             | `paste` (default) or `type`                                     |
@@ -190,7 +189,7 @@ out/in). Highlights:
 | `[indicator]`      | `mode`                             | `tray` / `notify` / `off`                                       |
 |                    | `floating`                         | show the cursor-anchored Wispr-style overlay                    |
 | `[history]`        | `enabled`, `max_entries`           | append-only JSONL log of every dictation                        |
-| `[voice_commands]` | `scratch_enabled`                  | recognize "scratch that" / "undo that" / "never mind"           |
+| `[voice_commands]` | `scratch_enabled`                  | recognize "scratch that"                                        |
 | `[log]`            | `file`                             | log path (`""` ⇒ stderr only)                                   |
 
 ---
@@ -241,15 +240,11 @@ ordinary words):
 
 **Editing commands** (handled by the daemon — sends backspaces, not text):
 
-- "scratch that", "delete that", "undo that", "remove that", "forget that",
-  "ignore that", "never mind"
+- "scratch that"
 
-Said at the **start** of an utterance, these erase the last paste. Used
-mid-sentence (e.g. "send it to Bob, scratch that, send it to Alice") they're
-treated as ordinary speech and the LLM cleans them up normally.
-
-Append a replacement: *"scratch that, send it to Alice instead"* will erase
-the previous paste and type the part after the comma.
+Said **on its own** within 30 seconds of a dictation, it erases that paste. Any
+longer sentence containing it is typed like ordinary speech, and so are phrases
+like "never mind" or "undo that", which people also just say.
 
 Mis-heard names or jargon are fixed deterministically with `[personalize]
 corrections` (one `Target: variant1, variant2` rule per line).

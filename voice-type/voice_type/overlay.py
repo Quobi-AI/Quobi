@@ -25,8 +25,10 @@ class FloatingOverlay(Indicator):
         self._root = None
         self._top = None
         self._canvas = None
-        self._W = 280
+        self._W = 280  # minimum size, before scaling
         self._H = 56
+        self._scale = 1.0
+        self._size = (0, 0)
         self._thread: threading.Thread | None = None
 
     # --- Indicator API --------------------------------------------------
@@ -105,14 +107,11 @@ class FloatingOverlay(Indicator):
             except tk.TclError:
                 pass
 
-        screen_w = top.winfo_screenwidth()
-        screen_h = top.winfo_screenheight()
-        x = (screen_w - self._W) // 2
-        y = screen_h - self._H - 90
-        top.geometry(f"{self._W}x{self._H}+{x}+{y}")
+        # 1.0 on a normal 96-dpi screen. _redraw sizes and places the window.
+        self._scale = max(1.0, root.winfo_fpixels("1i") / 96)
 
         canvas = tk.Canvas(
-            top, width=self._W, height=self._H,
+            top,
             bg="#0d0d10", highlightthickness=0, bd=0,
         )
         canvas.pack(fill="both", expand=True)
@@ -157,41 +156,48 @@ class FloatingOverlay(Indicator):
         except Exception:  # noqa: BLE001
             pass
 
-        c = canvas
-        W, H = self._W, self._H
+        width, height = self._paint(canvas), round(self._H * self._scale)
+        if (width, height) != self._size:
+            self._size = (width, height)
+            x = (top.winfo_screenwidth() - width) // 2
+            y = top.winfo_screenheight() - height - 90
+            top.geometry(f"{width}x{height}+{x}+{y}")
+
+    def _paint(self, c) -> int:
+        """Draw the current state on canvas `c`; returns the width it needs.
+        Everything is placed after the measured text, so nothing can overlap."""
+        from tkinter import font as tkfont
+
+        def px(n: float) -> int:
+            return round(n * self._scale)
+
         cr, cg, cb = _STATE_COLOR[self._state]
         color = f"#{cr:02x}{cg:02x}{cb:02x}"
-
+        recording = self._state == State.RECORDING
         c.delete("all")
 
-        # Status dot — pulses subtly during recording via mic level.
-        cx = 22
-        cy = H // 2
-        base_r = 6
-        boost = int(self._mic_level * 3) if self._state == State.RECORDING else 0
-        r = base_r + boost
+        # Status dot: pulses subtly with the mic level while recording.
+        cx, cy = px(22), px(self._H) // 2
+        r = px(6 + (self._mic_level * 3 if recording else 0))
         c.create_oval(cx - r, cy - r, cx + r, cy + r, fill=color, outline="")
 
-        # State + detail text.
+        # State + detail text. Negative size = pixels, so it follows our scale.
+        font = tkfont.Font(root=c, family="DejaVu Sans", size=-px(15))
         label = self._state.value
         if self._detail:
             label = f"{label}   ·   {self._detail}"
-        c.create_text(
-            42, cy, anchor="w", text=label,
-            fill="#f1f1f4", font=("DejaVu Sans", 11, "normal"),
-        )
+        c.create_text(px(42), cy, anchor="w", text=label, fill="#f1f1f4", font=font, tags="label")
+        text_w = font.measure(label)
+        if not recording:
+            return max(px(self._W), px(42) + text_w + px(18))
 
-        # Mic-level bar — only meaningful while recording.
-        if self._state == State.RECORDING:
-            bar_x0, bar_x1 = W - 84, W - 18
-            by = H // 2
-            c.create_rectangle(
-                bar_x0, by - 3, bar_x1, by + 3,
-                fill="#1f1f24", outline="",
-            )
-            fill_w = int((bar_x1 - bar_x0) * self._mic_level)
-            if fill_w > 0:
-                c.create_rectangle(
-                    bar_x0, by - 3, bar_x0 + fill_w, by + 3,
-                    fill=color, outline="",
-                )
+        # Mic-level meter, right of the timer. Reserve room for a long timer so
+        # the bar doesn't change size while it counts.
+        text_w = max(text_w, font.measure(f"{self._state.value}   ·   000.0s"))
+        x0 = px(42) + text_w + px(16)
+        x1 = x0 + px(66)
+        c.create_rectangle(x0, cy - px(3), x1, cy + px(3), fill="#1f1f24", outline="", tags="meter")
+        fill_w = int((x1 - x0) * self._mic_level)
+        if fill_w > 0:
+            c.create_rectangle(x0, cy - px(3), x0 + fill_w, cy + px(3), fill=color, outline="", tags="meter")
+        return max(px(self._W), x1 + px(18))

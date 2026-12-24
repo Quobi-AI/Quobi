@@ -100,11 +100,10 @@ def make_engine(transcriber=None, formatter=None, cap="formatted",
 
 class SplitWavTest(unittest.TestCase):
     def test_split_wav_chunks_and_duration(self) -> None:
-        chunks, dur = E.split_wav(make_wav(13.0), 6.0)
-        self.assertEqual(len(chunks), 3)
-        self.assertAlmostEqual(dur, 13.0, places=2)
-        with wave.open(io.BytesIO(chunks[0])) as w:
-            self.assertEqual(w.getnframes(), 6 * 16000)
+        # Where the cuts land is covered by test_chunking.py.
+        chunks, dur = E.split_wav(make_wav(21.0), 6.0)
+        self.assertGreater(len(chunks), 1)
+        self.assertAlmostEqual(dur, 21.0, places=2)
 
     def test_split_wav_keeps_48k_stereo(self) -> None:
         chunks, _ = E.split_wav(make_wav(2.0, rate=48000, channels=2), 6.0)
@@ -174,8 +173,13 @@ class DictateTest(unittest.TestCase):
                 with wave.open(io.BytesIO(wav_bytes)) as w:
                     return f"n{w.getnframes()}"
         eng, _ = make_engine(transcriber=Seq())
-        r = eng.dictate(make_wav(13.0), None, "t")
-        self.assertEqual(r.raw, "n96000 n96000 n16000")
+        wav = make_wav(21.0)
+        want = []
+        for c in E.split_wav(wav, 6.0)[0]:
+            with wave.open(io.BytesIO(c)) as w:
+                want.append(f"n{w.getnframes()}")
+        self.assertGreater(len(want), 1)
+        self.assertEqual(eng.dictate(wav, None, "t").raw, " ".join(want))
 
     def test_dictate_style_capped(self) -> None:
         f = StubFormatter()
@@ -238,6 +242,19 @@ class DictateTest(unittest.TestCase):
         self.assertEqual(eng.ready(), {"stt": "ready", "cleanup": "loaded"})
         eng2, _ = make_engine(formatter=None)
         self.assertEqual(eng2.ready()["cleanup"], "unloaded")
+
+
+class FillerOnlyTest(unittest.TestCase):
+    def test_filler_only_clip_is_empty_and_not_saved(self) -> None:
+        class Mm(StubTranscriber):
+            def transcribe(self, wav_bytes):
+                return "Mm-hmm."
+
+        hist = StubHistory()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            eng = E.Engine(Config(), Mm(), pool, lambda: None, hist, style_cap="formatted")
+            self.assertEqual(eng.dictate(make_wav(3.0), None, "t").text, "")
+        self.assertEqual(hist.records, [])
 
 
 class SharedPoolTest(unittest.TestCase):

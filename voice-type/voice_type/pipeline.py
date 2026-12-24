@@ -15,18 +15,18 @@ from .indicator import Indicator, State
 from .log import log
 from .output import OutputBackend
 from .postprocess import apply_corrections, parse_corrections, postprocess  # noqa: F401  (re-exported)
-from .readiness import clear_mic_issue, write_mic_issue
+from .readiness import clear_mic_issue, mic_issue_path, write_mic_issue
 from .transcribe import TranscriptionError
 
-# Phrases recognized as "erase the last paste." Detection runs *after* LLM
-# cleanup, so we allow trailing punctuation the model commonly adds. We
-# only match at the start of the utterance — mid-sentence "scratch that"
-# is left to the LLM to interpret as ordinary speech.
+# Phrases that erase the last paste. Erasing sends backspaces to whatever window
+# has focus, so it only fires when the phrase is the whole dictation and the paste
+# is recent; otherwise it is typed like any other text.
 from ._shared import scratch_phrases as _shared_scratch_phrases
 from ._shared import whisper_hallucinations as _shared_hallucinations
 
 # Source of truth: shared/scratch-phrases.json and shared/hallucinations.json
 SCRATCH_PHRASES = _shared_scratch_phrases()
+SCRATCH_WINDOW_SEC = 30.0
 _WHISPER_HALLUCINATIONS = _shared_hallucinations()
 
 
@@ -40,57 +40,21 @@ def _is_whisper_hallucination(text: str) -> bool:
     return bool(stripped) and stripped in _WHISPER_HALLUCINATIONS
 
 
-def _is_mid_sentence(context: str | None) -> bool:
-    """Decide if cleaned-text first letter should be lowercased.
-
-    Rules (in priority order):
-      - context is None (peek failed)            -> False (don't change)
-      - context is empty                         -> False (at start of doc)
-      - any newline in trailing whitespace       -> False (new line = sentence start)
-      - last non-whitespace char is . ! ?        -> False (just ended a sentence)
-      - last non-whitespace char is anything else (letter/digit/comma/etc.) -> True
-    """
-    if context is None or context == "":
-        return False
-    rstripped = context.rstrip()
-    trailing_ws = context[len(rstripped):]
-    if "\n" in trailing_ws or "\r" in trailing_ws:
-        return False
-    if not rstripped:
-        return False
-    last = rstripped[-1]
-    if last in ".!?":
-        return False
-    return True
+def _is_scratch(text: str) -> bool:
+    """True when the whole dictation is the command, not a sentence that merely
+    starts with it."""
+    return text.lower().strip(",.!?;:- \t\n") in SCRATCH_PHRASES
 
 
-def _lowercase_first(text: str) -> str:
-    if not text:
-        return text
-    return text[0].lower() + text[1:]
-
-
-def _scratch_match(text: str) -> str | None:
-    lower = text.lower().lstrip(",.!?;:- \t\n")
-    for phrase in SCRATCH_PHRASES:
-        if lower == phrase:
-            return phrase
-        if lower.startswith(phrase) and lower[len(phrase):len(phrase) + 1] in (
-            "", " ", ",", ".", "!", "?", ";", ":", "-", "\t", "\n",
-        ):
-            return phrase
-    return None
-
-
-def _scratch_remainder(text: str, phrase: str) -> str:
-    lower = text.lower()
-    idx = lower.find(phrase)
-    if idx < 0:
-        return ""
-    return text[idx + len(phrase):].lstrip(",.!?;:- \t\n")
+# Mean amplitude (int16) below which the input carries no signal at all: muted,
+# unplugged, or the wrong device. A working mic in a quiet room reads about 20-100.
+_DEAD_MIC_AMP = 10.0
 
 
 class Pipeline:
+    # How long a failure stays on the recording bar before it hides.
+    FAILURE_SHOWN_SEC = 2.0
+
     def __init__(
         self,
         cfg: Config,
@@ -115,7 +79,9 @@ class Pipeline:
         self._futures: dict[int, Future] = {}
         self._chunk_wavs: dict[int, bytes] = {}
         self._last_paste_chars = 0
+        self._last_paste_at = 0.0
         self._ticker_stop: threading.Event | None = None
+        self._recordings = 0  # counts starts, so an old failure can't hide a new recording
         # Pre-erase is only needed when the listener can't suppress the
         # hotkey from reaching the focused window. The grab+replay evdev
         # listener handles every key cleanly; pynput on X11 with a
@@ -183,6 +149,19 @@ class Pipeline:
 
     # ---- recording lifecycle ------------------------------------------
 
+    def _show_failure(self, reason: str) -> None:
+        """Say what went wrong on the recording bar, then hide it."""
+        shown_for = self._recordings
+        self._indicator.set_state(State.ERROR, reason)
+
+        def _hide() -> None:
+            if self._recordings == shown_for and not self._recorder.is_recording():
+                self._indicator.set_state(State.IDLE)
+
+        t = threading.Timer(self.FAILURE_SHOWN_SEC, _hide)
+        t.daemon = True
+        t.start()
+
     def _start_recording(self) -> None:
         with self._lock:
             for f in self._futures.values():
@@ -190,8 +169,11 @@ class Pipeline:
             self._futures.clear()
             self._chunk_wavs.clear()
         if self._recorder.start():
+            self._recordings += 1
             self._indicator.set_state(State.RECORDING, "0.0s")
             self._start_ticker()
+        elif not self._recorder.is_recording():
+            self._show_failure("can't open the mic")
 
     def _stop_and_finalize(self) -> None:
         duration = self._recorder.stop()
@@ -295,14 +277,14 @@ class Pipeline:
                     "suppressed Whisper hallucination: raw=%r duration=%.2fs amp=%.1f",
                     raw, duration, mean_amp,
                 )
-                self._indicator.set_state(State.IDLE)
+                self._show_failure("no speech")
                 return
 
         if not raw:
             mean_amp = self._recorder.mean_amplitude()
             if errors:
                 msg = errors[0]
-                self._indicator.set_state(State.ERROR)
+                self._show_failure("couldn't transcribe")
                 # Record the failure with its audio so the user can retry
                 # from the history GUI once their network is back.
                 self._history.append(
@@ -311,34 +293,39 @@ class Pipeline:
                 )
                 if self._cfg.indicator.notify_on_error:
                     self._indicator.notify(
-                        "voice-type", f"Transcription failed: {msg}", urgent=True
+                        "Quobi", f"Transcription failed: {msg}", urgent=True
                     )
-            elif mean_amp < 80.0:
-                # Name the device: a silent recording is usually the wrong
-                # default input (e.g. a capture card took over), not a mute.
+            elif mean_amp < _DEAD_MIC_AMP:
+                # Name the device: no signal is usually the wrong default input
+                # (e.g. a capture card took over), not a mute. Notify once, not on
+                # every press, until the mic picks something up again.
+                self._show_failure("no mic signal")
+                first = not mic_issue_path().exists()
                 device = default_input_name()
                 log().warning(
-                    "mic appears muted (mean amplitude=%.1f, input=%s)",
+                    "no mic signal (mean amplitude=%.1f, input=%s)",
                     mean_amp, device or "unknown",
                 )
                 write_mic_issue(device=device, mean_amplitude=mean_amp)
-                where = f" from {device}" if device else ""
-                self._indicator.notify(
-                    "voice-type",
-                    f"No audio detected{where}. Check that it's your microphone "
-                    "and that it isn't muted.",
-                    urgent=True,
-                )
+                if first:
+                    where = f" from {device}" if device else ""
+                    self._indicator.notify(
+                        "Quobi",
+                        f"No signal{where}. Check that it's your microphone "
+                        "and that it isn't muted.",
+                        urgent=True,
+                    )
             else:
+                clear_mic_issue()  # room noise: the mic works, nothing was said
                 log().info("skip empty-transcript (amp=%.1f)", mean_amp)
-            self._indicator.set_state(State.IDLE)
+                self._show_failure("no speech")
             return
 
         clear_mic_issue()  # the mic heard speech
 
         if errors and self._cfg.indicator.notify_on_error:
             self._indicator.notify(
-                "voice-type",
+                "Quobi",
                 f"{len(errors)} chunk(s) failed — transcript may be partial",
             )
 
@@ -348,7 +335,7 @@ class Pipeline:
         cleaned, _ = postprocess(raw, self._formatter, self._corrections)
 
         if not cleaned.strip():
-            self._indicator.set_state(State.IDLE)
+            self._show_failure("no speech")
             return
 
         # Single sleep before any synthesized input — covers pre-erase,
@@ -363,44 +350,27 @@ class Pipeline:
             except Exception as e:  # noqa: BLE001
                 log().debug("pre-erase failed: %s", e)
 
-        # Scratch-that: erase last paste, optionally replace with remainder.
-        if self._cfg.voice_commands.scratch_enabled and self._last_paste_chars > 0:
-            phrase = _scratch_match(cleaned)
-            if phrase:
-                n = self._last_paste_chars
-                self._last_paste_chars = 0
-                try:
-                    self._output.erase(n)
-                    log().info("scratch: erased %d chars", n)
-                    self._history.append(raw, "", duration, kind="scratch")
-                except Exception as e:  # noqa: BLE001
-                    log().warning("erase failed: %s", e)
-                remainder = _scratch_remainder(cleaned, phrase)
-                if not remainder.strip():
-                    if self._cfg.indicator.notify_on_success:
-                        self._indicator.notify("voice-type", f"Scratched {n} chars")
-                    self._indicator.set_state(State.IDLE)
-                    return
-                cleaned = remainder
-
-        # Context-aware capitalization ----------------------------------
-        # Peek the few chars before the cursor and decide whether to
-        # lowercase the first letter (we're mid-sentence) or leave Llama's
-        # capitalization (we're at sentence start / line start / doc start).
+        # Scratch that: erase the last paste.
         if (
-            self._cfg.output.smart_capitalize
-            and self._cfg.output.mode == "paste"
-            and hasattr(self._output, "peek_context")
+            self._cfg.voice_commands.scratch_enabled
+            and self._last_paste_chars > 0
+            and time.monotonic() - self._last_paste_at <= SCRATCH_WINDOW_SEC
+            and _is_scratch(cleaned)
         ):
+            n = self._last_paste_chars
+            self._last_paste_chars = 0
             try:
-                ctx = self._output.peek_context()
-                if _is_mid_sentence(ctx):
-                    cleaned = _lowercase_first(cleaned)
-                    log().debug("smart-cap: lowered first letter (ctx=%r)", ctx)
-                else:
-                    log().debug("smart-cap: kept caps (ctx=%r)", ctx)
+                self._output.erase(n)
+                log().info("scratch: erased %d chars", n)
+                self._history.append(raw, "", duration, kind="scratch")
             except Exception as e:  # noqa: BLE001
-                log().debug("smart-cap peek raised: %s", e)
+                log().warning("erase failed: %s", e)
+                self._show_failure("couldn't erase")
+                return
+            if self._cfg.indicator.notify_on_success:
+                self._indicator.notify("Quobi", f"Scratched {n} chars")
+            self._indicator.set_state(State.IDLE)
+            return
 
         # Type / paste / clipboard --------------------------------------
         mode = self._cfg.output.mode
@@ -408,6 +378,7 @@ class Pipeline:
             if mode == "type":
                 self._output.type_text(cleaned)
                 self._last_paste_chars = len(cleaned)
+                self._last_paste_at = time.monotonic()
                 summary = f"Typed {len(cleaned)} chars"
             elif mode == "clipboard":
                 # Clipboard-only: drop text in the clipboard for the user to
@@ -423,6 +394,7 @@ class Pipeline:
                     keep_clipboard=self._cfg.output.preserve_clipboard,
                 )
                 self._last_paste_chars = len(cleaned)
+                self._last_paste_at = time.monotonic()
                 summary = f"Pasted {len(cleaned)} chars"
             self._history.append(
                 raw, cleaned, duration, status="ok",
@@ -435,11 +407,11 @@ class Pipeline:
             # worked). Other modes only notify if explicitly requested.
             if mode == "clipboard" or self._cfg.indicator.notify_on_success:
                 self._indicator.notify(
-                    "voice-type", f"{summary} in {total:.1f}s"
+                    "Quobi", f"{summary} in {total:.1f}s"
                 )
         except Exception as e:  # noqa: BLE001
             log().exception("output failed: %s", e)
-            self._indicator.set_state(State.ERROR)
+            self._show_failure("couldn't paste")
             # Transcription succeeded but we couldn't insert it — save it so
             # the user can copy it from the history GUI.
             self._history.append(
@@ -449,8 +421,8 @@ class Pipeline:
             )
             if self._cfg.indicator.notify_on_error:
                 self._indicator.notify(
-                    "voice-type", f"Output failed (text saved to history): {e}",
+                    "Quobi", f"Output failed (text saved to history): {e}",
                     urgent=True,
                 )
-        finally:
+        else:
             self._indicator.set_state(State.IDLE)

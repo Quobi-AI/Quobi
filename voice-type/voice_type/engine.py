@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Callable
 
+from .chunking import quiet_cut
 from .config import Config
 from .format import Formatter
 from .log import log
@@ -105,16 +106,18 @@ def _write_wav(params: tuple[int, int, int], frames: bytes) -> bytes:
 
 
 def split_wav(wav_bytes: bytes, chunk_sec: float) -> tuple[list[bytes], float]:
-    """Split a WAV into chunk_sec pieces with the source's own format, so they
-    interleave with hotkey chunks in the shared pool. Returns (chunks, seconds)."""
+    """Split a WAV at pauses, like the recorder does, keeping its own format so
+    the pieces interleave with hotkey chunks. Returns (chunks, seconds)."""
+    import numpy as np
     params, frames, nframes = _read_wav(wav_bytes)
     channels, width, rate = params
     frame_size = channels * width
-    per_chunk = max(1, int(chunk_sec * rate))
-    chunks = [
-        _write_wav(params, frames[i * frame_size:(i + per_chunk) * frame_size])
-        for i in range(0, nframes, per_chunk)
-    ]
+    mono = np.frombuffer(frames, dtype=np.int16).reshape(-1, channels).mean(axis=1)
+    chunks, start = [], 0
+    while (cut := quiet_cut(mono[start:], rate, chunk_sec)) is not None:
+        chunks.append(_write_wav(params, frames[start * frame_size:(start + cut) * frame_size]))
+        start += cut
+    chunks.append(_write_wav(params, frames[start * frame_size:]))
     return chunks, nframes / rate
 
 
@@ -198,7 +201,8 @@ class Engine:
             return Result("", "", False, ms())
 
         text, cleaned = postprocess(raw, self._get_formatter(), self._corrections, style)
-        self._history.append(raw, text, duration, source="api", client=client)
+        if text.strip():  # filler-only clips ("Mm-hmm.") are the same as silence
+            self._history.append(raw, text, duration, source="api", client=client)
         return Result(text, raw, cleaned, ms())
 
     def clean(self, text: str, style: str | None, client: str) -> Result:

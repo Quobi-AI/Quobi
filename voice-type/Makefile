@@ -183,6 +183,10 @@ test: $(VENV)/.deps
 	$(VENV_PY) tests/test_selfcheck.py
 	$(VENV_PY) tests/test_readiness.py
 	$(VENV_PY) tests/test_mic_issue.py
+	$(VENV_PY) tests/test_postprocess.py
+	$(VENV_PY) tests/test_overlay.py
+	$(VENV_PY) tests/test_chunking.py
+	$(VENV_PY) tests/test_scratch.py
 	$(VENV_PY) tests/test_api_config.py
 	$(VENV_PY) tests/test_history_source.py
 	$(VENV_PY) tests/test_engine.py
