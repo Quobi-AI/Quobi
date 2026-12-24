@@ -68,12 +68,21 @@ export function SettingsView({
     return () => { active = false; clearInterval(poll); clearTimeout(timeout); };
   }, [running, requested]);
 
-  async function toggleCleanup() {
-    const enabled = runtime?.state !== "loaded";
+  // The saved choice (config), or the one just made while the daemon applies it.
+  const [chosen, setChosen] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (chosen !== null && status?.cleanup_enabled === chosen) setChosen(null);
+  }, [chosen, status?.cleanup_enabled]);
+  const cleanupOn = chosen ?? status?.cleanup_enabled ?? true;
+  async function setCleanupOn(enabled: boolean) {
+    if (enabled === cleanupOn) return;
     setControlError("");
     try {
+      // Saved to config: applies to the hotkey and the API, and survives restarts.
+      // A running daemon picks it up within a second; a stopped one at its next start.
       await setCleanupEnabled(enabled);
-      setRequested(enabled);
+      setChosen(enabled);
+      if (running) setRequested(enabled);
     } catch (error) {
       setControlError(String(error));
     }
@@ -290,23 +299,24 @@ export function SettingsView({
           The polish pass that strips filler and fixes punctuation. Runs fully
           on-device — your words never leave this machine, with zero per-use cost.
         </p>
-        <Row label="llama.cpp">
-          <button
-            onClick={toggleCleanup}
-            disabled={!running || !runtime || loading || unloading}
-            className="rounded-md border border-line bg-surface px-3 py-1.5 text-[12px] font-medium hover:border-accent disabled:opacity-50"
-          >
-            {loading ? "Loading…" : unloading ? "Unloading…" :
-              runtime?.state === "loaded" ? "Unload model" : "Load model"}
-          </button>
+        <Row label="Cleanup">
+          <Toggle
+            options={["on", "off"]}
+            value={cleanupOn ? "on" : "off"}
+            onChange={(v) => void setCleanupOn(v === "on")}
+            labels={{ on: "On", off: "Off · speech only" }}
+          />
         </Row>
         <p aria-live="polite" className="mt-1 text-[11px] text-fg-soft">
-          {controlError || (!running ? "Start dictation to control the cleanup model." :
-            runtime?.error || (!runtime ? "Waiting for daemon status…" :
-            runtime.state === "loaded" ? "Loaded. Unload to free memory and keep dictating raw text." :
-            runtime.state === "unloaded" ? "Unloaded. Dictation uses raw text." : ""))}
+          {controlError || (!cleanupOn
+            ? (unloading ? "Turning off…" :
+              "Off. Quobi types exactly what the speech model hears, for the hotkey and for apps using the API. The cleanup model isn't loaded, so it uses no memory or GPU.")
+            : !running ? "On. The cleanup model loads when dictation starts."
+            : runtime?.error || (loading ? "Loading the cleanup model…" :
+              runtime?.state === "loaded" ? "On. Every dictation, from the hotkey or the API, is cleaned up." :
+              "Waiting for daemon status…"))}
         </p>
-        {(
+        {cleanupOn && (
           <>
             {/* Download a Quill cleanup model (public, Apache-2.0, quobi/quill).
                 Only models you DON'T have yet are shown here — once downloaded a

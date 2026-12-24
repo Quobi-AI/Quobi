@@ -39,9 +39,11 @@ function runDownload(
   });
 }
 
-export function SetupBanner() {
+export function SetupBanner({ cleanupOn = true }: { cleanupOn?: boolean }) {
   const [speechReady, setSpeechReady] = useState<boolean | null>(null);
-  const [cleanupReady, setCleanupReady] = useState<boolean | null>(null);
+  const [cleanupFile, setCleanupReady] = useState<boolean | null>(null);
+  // With cleanup switched off (Settings → Cleanup), only the speech model is needed.
+  const cleanupReady = cleanupOn ? cleanupFile : true;
   const [phase, setPhase] = useState<Phase>(null);
   const [pct, setPct] = useState(0);
   const [error, setError] = useState("");

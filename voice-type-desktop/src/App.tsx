@@ -55,7 +55,7 @@ export default function App() {
   return (
     <div className="flex h-screen flex-col bg-bg">
       <TopBar tab={tab} setTab={setTab} status={status} theme={theme} />
-      <SetupBanner />
+      <SetupBanner cleanupOn={status?.cleanup_enabled ?? true} />
       <ReadinessPanel onChanged={refresh} />
 
       {tab === "history" && (
